@@ -13,7 +13,7 @@
 import { AppError } from '../core/errors.js';
 import { createContextualLogger } from '../infra/logging/contextual.js';
 import { sanitizeForJsonRequest } from '../infra/security/sanitizers.js';
-import { readVaultSecretByKey } from '../security/vault-boundary.js';
+import { withVaultSecret, VaultSecretUnavailableError } from '../security/vault-boundary.js';
 import { AnthropicProvider } from './anthropic/adapter.js';
 import { GlmProvider } from './glm/adapter.js';
 import {
@@ -1072,30 +1072,21 @@ export function resolveProviderVaultKey(
   if (!vaultRef) return undefined;
 
   try {
-    const result = readVaultSecretByKey(
+    return withVaultSecret(
       vaultRef,
       { surface: 'system', command: 'resolve-provider-vault-key' },
+      (plaintext) => plaintext,
       rawEnv,
     );
-
-    if (result.found && result.plaintext) {
-      return result.plaintext;
-    }
-    if (result.error) {
-      // Vault returned a non-throwing failure (e.g. decryption failed —
-      // see vault-boundary truth model). Surface for diagnostics; the
-      // caller still gets undefined and falls back to plaintext envs.
+  } catch (error) {
+    // Missing entries are a normal unconfigured state; decryption/integrity
+    // failures surface a fixed classification without the secret.
+    if (!(error instanceof VaultSecretUnavailableError && error.errorCode === 'VAULT_ENTRY_NOT_FOUND')) {
       log.warn(
         { vaultKey: vaultRef, reason: 'vault_read_failed' },
         'provider vault key lookup did not return plaintext',
       );
     }
-    return undefined;
-  } catch {
-    log.warn(
-      { vaultKey: vaultRef, reason: 'vault_read_failed' },
-      'provider vault key lookup threw; falling back to plaintext env or undefined',
-    );
     return undefined;
   }
 }
@@ -1149,37 +1140,29 @@ export function resolveProviderKeyResult(
 
   if (vaultRef) {
     try {
-      const result = readVaultSecretByKey(
+      const key = withVaultSecret(
         vaultRef,
         { surface: 'system', command: 'resolve-provider-vault-key' },
+        (plaintext) => plaintext,
         rawEnv,
       );
-      if (result.found && result.plaintext) {
-        return { source: 'vault', key: result.plaintext };
-      }
+      return { source: 'vault', key };
+    } catch (error) {
+      const missing =
+        error instanceof VaultSecretUnavailableError &&
+        error.errorCode === 'VAULT_ENTRY_NOT_FOUND';
       // Vault ref set but entry missing — check for plaintext conflict
       const plaintextValue = rawEnv[PLAINTEXT_KEY_MAP[provider]];
       if (plaintextValue?.trim()) {
         return {
           source: 'conflict',
-          vaultError: result.error
-            ? 'Vault credential could not be read'
-            : `entry '${vaultRef}' not found in vault`,
+          vaultError: missing
+            ? `entry '${vaultRef}' not found in vault`
+            : 'Vault credential could not be read',
           plaintextKey: plaintextValue,
         };
       }
-      return { source: 'none', reason: result.error ? 'vault_error' : 'vault_not_found' };
-    } catch {
-      // Vault error — check for plaintext conflict
-      const plaintextValue = rawEnv[PLAINTEXT_KEY_MAP[provider]];
-      if (plaintextValue?.trim()) {
-        return {
-          source: 'conflict',
-          vaultError: 'Vault credential could not be read',
-          plaintextKey: plaintextValue,
-        };
-      }
-      return { source: 'none', reason: 'vault_error' };
+      return { source: 'none', reason: missing ? 'vault_not_found' : 'vault_error' };
     }
   }
 
