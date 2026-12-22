@@ -94,7 +94,7 @@ restart, MCP tool, atomic-write and CLI error projections (fixed codes,
 audit reasons, no raw exception text; sentinel suites added).
 Native Debug is deployed after 475 Rust and 577 TS tests; remaining legacy
 operator/diagnostic error surfaces and full sentinel coverage remain.
-Next: remaining S1.7/V01–V04/V11 acceptance and S2 reconciliation.
+Next: S2 manifest-generated MCP schemas, grants/session parity, V05 and remaining S1 acceptance/V01–V04/V11.
 
 | Order / task      | Bounded next change                                                                                                                                                                                       | Required evidence before closing                                                                                                                                                                                                                                                                                           | Existing assets to retain                                                                                                                         |
 | ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -138,7 +138,7 @@ release observation window.
 
 **Entry:** S1 operation/config contract stable. **Goal:** identical operations receive explainable, scoped policy decisions across surfaces.
 
-- [ ] S2.1 Version the tool manifest: input/output schema, tier, capability, effect, supported surface, executor and deprecation metadata.
+- [x] S2.1 Version the tool manifest: input/output schema, tier, capability, effect, supported surface, executor and deprecation metadata. (manifest v1 generated to `docs/generated/tool-manifest.v1.json`; output schema baseline is an open object, optional closed `ToolMeta.outputSchema` per tool.)
 - [ ] S2.2 Generate native authorization/catalog metadata, MCP schemas and docs from that contract. Validate every advertised and executable operation; reject unclassified additions.
 - [ ] S2.3 Replace ambiguous process-global authorization assumptions with explicit subject/session/grant context. Specify expiry, restart, logout and revocation semantics.
 - [ ] S2.4 Apply the same action policy to native dispatch, TS executor and MCP/HTTP registration while retaining deliberate surface restrictions.

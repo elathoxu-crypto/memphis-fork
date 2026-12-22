@@ -1,5 +1,52 @@
 # S1–S9 execution record
 
+## S2-A — versioned tool manifest and structured denials — 2026-12-22
+
+Author: mavis (MiniMax Code session mvs_30d2d79960584f4692c6a2da6814659e);
+self-review, no independent PR review.
+
+S2.1/S2.2: `src/gateway/tool-manifest.ts` defines manifest v1 from
+`TOOL_REGISTRY` + `NATIVE_TOOL_CONTRACTS`: per-tool schema version, tier,
+capability, derived effect class/side-effect flag, supported surfaces,
+executors, policy mapping, gateway-hidden flag, feature flag, deprecation
+metadata and input/output JSON schemas (v1 output schema baseline is an open
+JSON object; explicit `ToolMeta.outputSchema` can close it per tool).
+The builder fails closed on native contracts without registry metadata, missing
+input schemas, tier/capability drift and bad deprecation references; the
+strict parser explicitly rejects unknown manifest/schema/entry versions,
+unknown capabilities, surfaces and executors.
+
+`scripts/sync-tool-manifest.mts` (`npm run -s ops:sync-tool-manifest`) generates
+`docs/generated/tool-manifest.v1.json` (104 KB, all 64 tools), verifies the
+native manifest against the Rust catalog and dispatcher names, and also
+validates the serialized manifest round-trip. `--check` exits 1 on drift and
+is wired into CI next to the existing native-tier drift gate.
+
+S2.5: `src/gateway/tool-denial.ts` defines the structured `TOOL_DENIED` DTO
+(`gate`, `tool`, `surface`, `requiredTier`, `maxToolTier`, `featureFlag`,
+`reason`, narrow `remedy`). The turn-runtime surface gate, in-process executor
+(policy deny, approval, unknown, native-only, feature-disabled) and MCP server
+(policy deny and approval-pending responses) now emit it without blanket
+global tier-raising advice. Unclassified tool names fail closed on every
+surface even when the legacy `allowUnknownTools` flag is set.
+
+Tests: new `tests/unit/tool-manifest.test.ts` (7) and
+`tests/unit/tool-denial.test.ts` (3); updated surface-policy and in-process
+executor expectations. Targeted verification: 16 files / 151 tests passed,
+then manifest/denial selection 4 files / 31 tests; `tsc --noEmit` clean;
+scoped eslint clean; both generator `--check` gates up to date.
+
+Deploy: service stopped, full backup, `npm run build` exit 0, diff limited to
+6 JS artifacts (`gateway/surface-policy.js`, `gateway/tool-denial.js`,
+`gateway/tool-executor.js`, `gateway/tool-manifest.js`,
+`gateway/turn-runtime.js`, `mcp/server.js`); TUI (`e652bc1f…`) and
+`index.node` (`a553a21a…`) unchanged. Restart: MainPID 408714, active,
+NRestarts=0; health healthy, chain integrity ready 559/0; doctor 49 pass /
+11 warn / 0 fail; TUI check-only ok; recovery list empty; seven protected
+files byte-identical. Backup/rollback:
+`/home/memphis/.memphis-backup-s2-tool-manifest-JIg6ep`.
+
+
 ## E18-MCP-ERRORS — fixed MCP/bootstrap error projections (S1.7) — 2026-12-22
 
 Author: mavis (MiniMax Code session mvs_30d2d79960584f4692c6a2da6814659e);
