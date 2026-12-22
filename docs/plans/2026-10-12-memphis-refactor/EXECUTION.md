@@ -1,5 +1,23 @@
 # S1–S9 execution record
 
+## E18-WEB-SEARCH — fixed error projection (S1.7) — 2026-12-22
+
+Author: mavis (MiniMax Code session mvs_30d2d79960584f4692c6a2da6814659e);
+self-review, no independent PR review.
+
+`memphis_web_search` (DuckDuckGo HTML scrape) now returns the fixed error
+`Search failed` on transport exceptions instead of echoing the exception text;
+HTTP failures already used the fixed `Search request failed: HTTP <status>`.
+A new `tests/unit/web-search.test.ts` (4 tests) covers the empty-query refusal,
+the fixed HTTP failure without the provider body, the fixed transport failure
+without exception text, and the parse happy path.
+
+Build `npm run build` exit 0; deployed `dist/mcp/tools/web-search.js` only;
+`target/debug/memphis-tui` and `index.node` unchanged. One controlled restart:
+healthy after 24 s, MainPID 384126, NRestarts=0, health checks ok, chain
+integrity ready 559/0, protected hashes unchanged, check-only ok. Evidence/
+rollback: `/home/memphis/.memphis-backup-e18-web-search-TOLlbS`.
+
 ## E18-BRAVE — fixed search error projections (S1.7) — 2026-12-22
 
 Author: mavis (MiniMax Code session mvs_30d2d79960584f4692c6a2da6814659e);
