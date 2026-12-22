@@ -1,5 +1,68 @@
 # S1–S9 execution record
 
+## S2-C — grants, native policy parity, vault-use separation and V05 tests — 2026-12-22
+
+Author: mavis (MiniMax Code session mvs_30d2d79960584f4692c6a2da6814659e);
+self-review, no independent PR review.
+
+S2.3 explicit grant context: `Tier3Session` now carries `grantId`,
+`principal`, closed `scope: ['tier3:session']` and the global
+`revocationVersion` epoch, in addition to surface/actor, issue time and expiry.
+Persistence writes a schema-2 envelope (`schemaVersion`,
+`revocationVersion`, `sessions`) with 0600 atomic writes. Readers reject
+unknown schema versions, unknown scopes, unbound v2 entries and sessions from
+an older revocation epoch; legacy schema-1 arrays migrate preserving original
+`grantedAt`/`expiresAt` bounds under epoch 0. `revokeAllTier3Sessions`
+(logout/global revoke) increments the epoch, drops all grants, persists empty
+state and emits `tier3-revoke-all`. Rate-limit errors and Telegram passphrase
+failures now carry fixed text without raw exception details.
+
+S2.4 native parity: `chat_tool_executor.rs` reads `tool_permissions` from the
+shared SQLite database (missing table means no explicit policy) and enforces
+`deny` (gate `policy_denied`), `require-approval` (gate `approval_required`)
+and unknown policies fail closed (gate `policy_denied`) on the native
+dispatcher, in addition to the existing tier ceiling. Native errors use a new
+`OperatorError::ToolDenied` variant; `chat.rs` projects it through
+`project_tool_error` into the same structured `TOOL_DENIED` DTO (gate, tool,
+surface, required/max tier, narrow remedy kind/hint) used by TS surfaces.
+Existing unknown/tier messages remain substring-compatible.
+
+S2.5: native and TS denials now share the structured DTO without blanket
+global tier-raising advice.
+
+S2.6 vault inventory: `ARCHITECTURE.md` now records every vault-read
+entrypoint with class, authorization and plaintext-return status. Explicit
+human export remains gated CLI `vault/secret get` and authenticated HTTP
+`/v1/vault/decrypt`; no raw vault-get MCP/runtime tool is registered
+(`memphis_vault_list` is metadata-only and native-only; legacy
+`src/mcp/tools/vault-get.ts` is a non-advertised session-gated helper).
+Provider resolution (`resolveProviderKeyResult`/`resolveProviderVaultKey`) and
+the MiniMax H3 dedicated video credential now use `withVaultSecret`
+bounded-use instead of `readVaultSecretByKey`, so provider-use audits emit
+`vault.bounded-use` and callback failures are fixed classifications.
+`tests/unit/vault-surface-inventory.test.ts` pins the invariants.
+
+S2.7 tests: new cross-session authorization tests cover operator-gate context
+keying, fresh-process revoked/expired/revoked-all grants, surface/actor
+scoping after reload, and MCP approval requests consumed only by the
+originating MCP session (another server session cannot reuse the approved
+id). Existing malicious-tool-output and prompt-injection tests in
+`tests/unit/turn-runtime.test.ts` and `tests/unit/security.content-scan.test.ts`
+remain green.
+
+Verification: TS S2-C selection 9 files / 115 tests passed, additional
+vault/provider selection 7 files / 61 tests passed; `tsc --noEmit` clean;
+scoped eslint clean. Rust `cargo test -p memphis-operator`: 334 lib passed
+(1 ignored) plus 7 integration tests passed. `npm run build` exit 0 (Rust
+recompiled memphis-operator/TUI); dist diff 5 JS artifacts; `index.node`
+unchanged (`a553a21a…`); new TUI binary `b02c7cb1…` passed the native stream
+completion probe before service start. Restart: MainPID 423954, active,
+NRestarts=0; health healthy, chain integrity ready 559/0; doctor 49 pass /
+11 warn / 0 fail; TUI check-only ok; recovery empty; seven protected files
+byte-identical. Backup/rollback:
+`/home/memphis/.memphis-backup-s2-grants-policy-Kad0rZ`.
+
+
 ## S2-B — MCP input schemas generated from the registry contract — 2026-12-22
 
 Author: mavis (MiniMax Code session mvs_30d2d79960584f4692c6a2da6814659e);

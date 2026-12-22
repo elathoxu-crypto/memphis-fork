@@ -157,6 +157,26 @@ Generate native metadata, MCP schemas and documentation from a versioned manifes
 
 Session grants are bound to a principal, surface/session, scope, issue time, expiry and revocation version. An implementation decision on persistence must keep restart behavior explicit; it must not silently extend privileged access. Server-held grants or signed short-lived handles are preferable to a global boolean. The model never receives a passphrase to copy into a tool call.
 
+### Vault read entrypoints (S2.6 inventory, 2026-12-22)
+
+| Entrypoint | Class | Authorization | Returns plaintext? |
+| ------------------------------------------------------------ | ------------------ | ---------------------------------------- | ------------------------------------------------------------ |
+| `memphis vault get` / `memphis secret get` (CLI) | explicit human export | operator passphrase gate (`vault`/`secret` get) | yes, to the operator terminal only |
+| `memphis vault list` / `memphis secret list` (CLI) | metadata-read | operator passphrase gate | no |
+| `POST /v1/vault/decrypt` | explicit raw-entry export | API token; authenticated sensitive route | yes, explicit HTTP response |
+| `GET /v1/vault/entries` | metadata-read | API token; authenticated route | no |
+| MCP tool surface | metadata only (`memphis_vault_list`, native-only) | native tier 0; gateway-hidden | no raw get tool is registered |
+| `src/mcp/tools/vault-get.ts` helper | legacy library helper, not advertised/registered | operator session + vault-boundary | yes only if called directly in-process |
+| `resolveProviderKeyResult` / `resolveProviderVaultKey` | provider-use (`vault.bounded-use`) | configured provider reference, no model DTO | no public output; bounded callback only |
+| `memphis_minimax_h3` video credential | provider-use (`vault.bounded-use`) | dedicated `MINIMAX_VIDEO_VAULT_KEY`; tier-2 approval | no; fixed error DTOs |
+| `memphis_wallet_sign` | credential-use (`vault.bounded-use`) | tier-2 approval + operator session | no; public key/signature/message hash only |
+| Doctor/readiness vault probes | metadata / bounded-use | diagnostics | no secret values |
+
+Native `memphis_vault_list` returns keys and integrity metadata only; it never decrypts.
+Explicit raw export remains separate from diagnostic and provider-use capabilities.
+`tests/unit/vault-surface-inventory.test.ts` pins the no-raw-tool registry invariant,
+the gated CLI/authenticated HTTP export routes and bounded-use provider/tool wiring.
+
 ## Native conversation and context
 
 Extract `chat.rs` incrementally into session storage, context assembly, tool catalog, tool execution, streaming and cancellation modules. Keep the existing public facade while moving one responsibility per change. Share fixtures and semantics with TS compaction before attempting a shared execution engine.

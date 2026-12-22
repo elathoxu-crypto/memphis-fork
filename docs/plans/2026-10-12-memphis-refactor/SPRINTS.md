@@ -94,7 +94,11 @@ restart, MCP tool, atomic-write and CLI error projections (fixed codes,
 audit reasons, no raw exception text; sentinel suites added).
 Native Debug is deployed after 475 Rust and 577 TS tests; remaining legacy
 operator/diagnostic error surfaces and full sentinel coverage remain.
-Next: S2 manifest-generated MCP schemas, grants/session parity, V05 and remaining S1 acceptance/V01–V04/V11.
+S2 is locally implemented and tested with self-review on 2026-12-22 (author mavis;
+no independent PR review): manifest v1, generated MCP schemas, explicit grant
+context/revocation, structured denials, native explicit-policy parity and vault
+inventory/V05 fixtures all pass. Remaining work is independent review and the
+V01–V04/V11 acceptance evidence before S3–S9.
 
 | Order / task      | Bounded next change                                                                                                                                                                                       | Required evidence before closing                                                                                                                                                                                                                                                                                           | Existing assets to retain                                                                                                                         |
 | ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -140,11 +144,11 @@ release observation window.
 
 - [x] S2.1 Version the tool manifest: input/output schema, tier, capability, effect, supported surface, executor and deprecation metadata. (manifest v1 generated to `docs/generated/tool-manifest.v1.json`; output schema baseline is an open object, optional closed `ToolMeta.outputSchema` per tool.)
 - [x] S2.2 Generate native authorization/catalog metadata, MCP schemas and docs from that contract. Validate every advertised and executable operation; reject unclassified additions. (manifest v1 doc + CI generator; native tier table generator; all 62 MCP schemas derived from registry with audit parity.)
-- [ ] S2.3 Replace ambiguous process-global authorization assumptions with explicit subject/session/grant context. Specify expiry, restart, logout and revocation semantics.
-- [ ] S2.4 Apply the same action policy to native dispatch, TS executor and MCP/HTTP registration while retaining deliberate surface restrictions.
-- [ ] S2.5 Return structured denial reasons and the minimum required remedy. Remove blanket advice to raise global max tier.
-- [ ] S2.6 Inventory raw vault-read entrypoints; keep explicit human export separate from diagnostic and provider-use capabilities.
-- [ ] S2.7 Add tests for malicious tool output, prompt injection and attempted use of an unrelated session's authorization.
+- [x] S2.3 Replace ambiguous process-global authorization assumptions with explicit subject/session/grant context. Specify expiry, restart, logout and revocation semantics. (grantId/principal/scope/revocationVersion, schema-2 persistence, revokeAll epoch, context-keyed login cache; fresh-process tests.)
+- [x] S2.4 Apply the same action policy to native dispatch, TS executor and MCP/HTTP registration while retaining deliberate surface restrictions. (generated tier table + manifest surface/feature gate; native reads explicit SQLite deny/approval policy; MCP denial not discoverable.)
+- [x] S2.5 Return structured denial reasons and the minimum required remedy. Remove blanket advice to raise global max tier. (TOOL_DENIED DTO on surface gate, in-process executor, MCP and native projection.)
+- [x] S2.6 Inventory raw vault-read entrypoints; keep explicit human export separate from diagnostic and provider-use capabilities. (ARCHITECTURE inventory; no raw vault-get tool; provider/H3 use bounded-use; inventory test.)
+- [x] S2.7 Add tests for malicious tool output, prompt injection and attempted use of an unrelated session's authorization. (existing turn-runtime/content-scan sentinels + operator-context, fresh-process grants and MCP cross-session approval tests.)
 
 **Code:** `src/gateway/tool-registry/`, `src/gateway/tool-executor.ts`, `src/mcp/server.ts`, `src/infra/auth/operator-gate.ts`, `src/security/tier3-session.ts`, native `chat.rs`, tier generator and CI.
 
