@@ -71,6 +71,30 @@ Generic config mutation rejects changes to an existing vault's pepper with a typ
 
 Existing state/entry snapshots remain available until verification succeeds. Cache keys include configuration generation and vault identity; rotation invalidates both Rust and TS caches. Recovery distinguishes absent state, absent entry, malformed state, failed state authentication, failed entry authentication and integrity metadata mismatch. Cryptography alone cannot reliably distinguish a wrong pepper from corrupted authenticated state, so the current public code is `VAULT_STATE_AUTH_FAILED` unless additional recovery evidence establishes the cause.
 
+### Durability boundary (V02)
+
+- Configuration and vault files are published through a private temporary file
+  (`0600`), file `fsync`, atomic `rename`/`link`, and parent-directory `fsync`
+  (`src/infra/config/private-atomic-file.ts`); vault-state persistence and
+  configuration transactions use this path.
+- A configuration transaction commits a recovery journal before replacing the
+  target files; startup recovery reconciles an interrupted transaction from the
+  journal and the recorded hashes. A two-file rename is not assumed atomic.
+- SQLite runs in WAL mode with `synchronous=FULL` (the better-sqlite3 default,
+  not lowered); committed transactions survive a process crash and restart.
+- Covered by fixtures: process kill (SIGKILL) at the recorded rotation and
+  publication points, simulated `ENOSPC` after a partial temporary write, real
+  `EACCES` on an unwritable directory as the unprivileged user, simulated
+  `SQLITE_FULL` on the configuration journal (before and after target
+  publication), and a native I/O failure at journal creation in
+  `VaultReadGuard::acquire`. Original bytes stay readable and temporary files
+  are removed.
+- Not claimed: host power loss (drive write caches, filesystem `fsync` lying,
+  kernel crash), physical capacity exhaustion, and real disk-level `ENOSPC`
+  (the SQLite/native failures are simulated at the statement and path
+  boundary). A successful process restart is not evidence of power-loss
+  durability.
+
 ## Credential operations and result shape
 
 Expose operations with fixed semantics, not a generic model-supplied callback:

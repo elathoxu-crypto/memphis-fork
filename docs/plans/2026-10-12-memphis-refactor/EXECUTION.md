@@ -1,5 +1,254 @@
 # S1–S9 execution record
 
+## Declared revision for the 2026-12-22 gate runs
+
+The gate suites executed on 2026-12-22 ran against one runtime source state.
+That state is now committed on `feat/native-brave-search` in the 2026-12-22
+commits (native completion/recovery, providers M4, recovery reconcile, glob
+`fd --exclude`, worker/queue, setup/guards, soul manifest, ops-status, docs,
+the SQLite-journal failure test, and this record). The declared revision is
+the commit that adds this record (`docs(plans): execution record, durability
+boundary and 2026-12-22 gate runs`); its commit/tree hashes are written in the
+follow-up note appended right after it.
+
+An earlier working-tree tree hash computed with a temporary index
+(`89b0ff3f64e39659b2915d2032a755b21478c837`) is superseded: it was computed
+while the unanchored `work/` ignore rule still masked the new
+`src/infra/work/outcome-contract.ts`, so that tree was not self-contained.
+The rule is anchored to `/work/` in the worker commit.
+
+The S1.4/V01/V02/V04/V11/V03 fixture runs happened earlier the same day on the
+same runtime source; only test files and docs were added afterwards (new
+journal-failure test, native `vault_snapshot` test, entries in this file and
+ARCHITECTURE).
+
+## S1.7 transport error-surface scan — 2026-12-22
+
+Read-only inventory scan on the current uncommitted tree; no runtime source or
+artifact changed, no deployment, no commit.
+
+The HTTP route layer and MCP tool layer were scanned for public responses that
+carry a raw `error.message` / `String(error)` instead of a fixed DTO:
+
+- HTTP vault routes: all failure paths go through `vaultFailure()` (fixed
+  reader messages or a fixed fallback code). The earlier note that these catch
+  blocks expose arbitrary `error.message` no longer matches the source.
+- HTTP routes still returning a raw exception message: `chat`, `config`,
+  `decisions`, `memory`, `model-d`, `operational-config`, `soul`. None of these
+  is a vault-secret export path; they are recorded as candidates for the
+  complete matrix. No credential disclosure was demonstrated in this pass.
+- MCP tools returning raw exception text: 21 files (`brave-search`,
+  `chain-verify`, `code-read`, `config`, `db`, `embed`, `fs-ops`, `fs-write`,
+  `git`, `glob`, `grep`, `health-check`, `recall`, `restart`, `schedule`,
+  `self-deploy-verify`, `self-modify`, `self-plan`, `self-pr-open`, `soul`,
+  `web-search`). `config` passphrase-failure text comes from the operator gate;
+  `embed`/`brave-search`/`web-search` surface provider error text. `wallet-sign`
+  and `minimax-h3` keep their fixed DTOs from E18-WALLET / E18-H3.
+- V03 sentinel fixtures re-run (9 files / 113 tests) passed earlier the same
+  day; no new disclosure was observed.
+
+This is an inventory, not a closure: S1.7 and V03 remain open for a complete
+transport/diagnostic sentinel matrix that puts sentinels through these remaining
+raw-error surfaces (success, nested failures, headers, async rejection) and
+converts any demonstrated exposure to fixed DTOs.
+
+## V03 sentinel/diagnostic fixtures re-run — 2026-12-22
+
+Read-only verification on the current uncommitted tree; no runtime source or
+artifact changed, no deployment, no commit.
+
+V03-focused sentinel and diagnostic fixtures re-run: 9 files, 113 tests passed
+— `vault-error-surfaces`, `vault-init-result`, `provider-diagnostics`,
+`wallet-sign`, `minimax-h3`, `openai-codex`, `backup-env-redacted`,
+`backup-pepper-restore-path`, `test-runtime-isolation`. Related sentinel
+coverage also ran green earlier the same day in the S1.4/V01/V02 sets
+(`vault-reader-surfaces`, `vault-boundary`, `config-reload-secrets`,
+`security-audit-errors`, `provider-vault-alias`). No new disclosure was
+observed in this pass; it re-establishes the existing bounded sentinel coverage
+on this tree. V03 and S1.7 remain open for the complete transport/diagnostic
+matrix at one declared revision.
+
+## V04 cache/alias evidence re-run — 2026-12-22
+
+Read-only verification on the current uncommitted tree; no runtime source or
+artifact changed, no deployment, no commit. V04-focused fixtures were re-run
+against one tree: 7 files, 42 tests passed.
+
+- Config-generation cache invalidation: `vault-cache-lifecycle` — the derived
+  key is cleared after an accepted reload, retained for no-op, dry-run and
+  rejected changes, invalidated and cleared on an accepted configuration
+  generation, cleared by explicit invalidation; an unchanged key is reused
+  while entry replacement and removal are immediately visible.
+- Long-lived external pepper rotation: `vault-pepper-cache-processes` — warm
+  TS and native processes reject an externally rotated pepper and accept it
+  after a fresh configuration load.
+- Replacement / removal and entry selection: `vault-entry-delete` (every entry
+  with the key removed, others preserved, zero removals reported for an
+  unknown key) and `vault-entry-parity` (BOM-preserving reads, append-order
+  selection rather than timestamp, legacy tags/metadata without rewriting,
+  extension metadata preserved when another key is deleted).
+- TS/native alias parity: `provider-vault-alias-parity` with 4 provider cases
+  (minimax, deepseek, glm, anthropic) covering aliases, newest entries and
+  explicit-reference failures; `provider-vault-alias` covers the configured
+  reference in both resolution APIs plus missing-entry versus decryption
+  failure.
+- `runtime-config-snapshot` pins provenance and generation and exports
+  identical absolute paths to native.
+
+This packages the V04 clause evidence on this tree; acceptance at one declared
+revision remains open (see the VALIDATION matrix).
+
+## V11 launch-path fixtures re-run — 2026-12-22
+
+Read-only verification on the current uncommitted tree; no runtime source or
+artifact changed, no deployment, no commit.
+
+Nine launch/path fixtures re-run, all passing: 9 files, 57 tests —
+`runtime-launch-paths` (fresh launch contexts, inherited explicit paths
+preserved over dotenv across a second start), `install-root`,
+`config.paths`, `service.command`, `rust-tui-launcher`,
+`bin-memphis-launcher`, `paths-bridge-parity`, `vault-paths` and
+`env-dotenv-loading`. Together with the earlier E18-LAUNCH-PATHS evidence this
+re-establishes the local V11 launch-path cases on this tree. Memory and release
+gates are separate; full V11 acceptance remains open.
+
+## V01 config-surface fixtures re-run — 2026-12-22
+
+Read-only verification on the current uncommitted tree; no runtime source or
+artifact changed, no deployment, no commit.
+
+`config-writer-surfaces` reconciles one encrypted v2 fixture across every
+supported configuration mutation surface: dotenv and env-file writers, MCP
+`memphis_config_set`, HTTP `/v1/ops/config/set` (secret-tier gate returns 403;
+there is no elevated HTTP config-write route), the TUI host `config.set`
+(seeded tier-3 session), CLI `config set` (unsupported command → usage text) and
+a fresh process reading the unchanged files through TS/NAPI and native. Pepper
+replacement and unset are rejected with `pepper-rotate` guidance in every
+writer that accepts them; state, entries, `.env` bytes, process environment,
+runtime generation snapshot and the decrypted credential stay unchanged, and
+neither pepper nor secret appears in outputs.
+
+Config-related fixtures re-run, all passing:
+
+- 10 files / 79 tests: `config-writer-surfaces`, `config-writer-pepper`,
+  `config-write-safety`, `config-mutability`, `config-production-safety`,
+  `config.load`, `config-profiles`, `config-reload-provider-swap`,
+  `config-reload-secrets`, `runtime-config-snapshot`.
+- 10 files / 90 tests: `config-hot-reload`, `config.env-registry`,
+  `config.load.stdout-safety`, `config.paths`, `config-show-redaction`,
+  `config-surfaces`, `config-thresholds`, `config-transaction`,
+  `mcp-config-set`, `cognitive-config-loader`.
+- 1 file / 8 tests: integration `config-hot-reload-tui`.
+
+This re-establishes the V01 surface reconciliation on this tree; V01 and
+S1.4/S1.7 / V02–V04 / V11 acceptance remain open per the VALIDATION matrix.
+
+## V02 storage-failure fixtures re-run + durability boundary — 2026-12-22
+
+Read-only verification plus a documentation update on the current uncommitted
+tree; no runtime source or artifact changed, no deployment, no commit.
+
+The existing storage-failure fixtures were re-run: eight ENOSPC/EACCES
+configuration-transaction cases (pepper and master-key rotation, first and
+second target, fresh independent decrypting processes), plus
+`private-atomic-file-errors`, `security-audit-errors`,
+`writeblock-process-race` and `observability-sink-contract` — 32 tests passed in
+5 files (8 + 4 + 8 + 1 + 11). Combined
+with the earlier E18-STORAGE and E15-ROTATION SIGKILL evidence this
+re-establishes the TS target-publication failure coverage on this tree.
+
+New test-only evidence added the same day:
+
+- `tests/integration/config-transaction-journal-failures.test.ts` simulates
+  SQLITE_FULL at the journal statement boundary (a better-sqlite3 mock;
+  `PRAGMA max_page_count` is not persistent across connections). Failure to
+  persist the `prepared` intent leaves every target byte-identical, rolls the
+  journal back and a retry commits; failure to record `committed` after file
+  publication keeps the prepared intent and the next process rolls it forward.
+  Two tests pass.
+- `crates/memphis-operator/src/vault_snapshot.rs` adds a native I/O failure
+  test: a journal directory path blocked by a regular file makes
+  `VaultReadGuard::acquire` return the typed `OperatorError::Vault` with no
+  panic and no published state; removing the blocker lets acquisition succeed.
+  `cargo test -p memphis-operator --lib vault_snapshot`: 6 tests passed. On
+  this path the native side writes only the SQLite journal files; state/entry
+  publication is the TS path covered above.
+
+The durability boundary is now declared in ARCHITECTURE.md ("Durability
+boundary (V02)"), based on the inspected write paths: `writePrivateAtomicFile`
+(private temp 0600 → file fsync → rename/link → directory fsync) is used by
+vault-state persistence and configuration transactions; the journal commits
+before target replacement; SQLite runs WAL with the default `synchronous=FULL`.
+Process crash/SIGKILL, simulated ENOSPC/EACCES on target publication,
+simulated SQLITE_FULL on the configuration journal and native journal-creation
+I/O failure are covered. Host power loss, physical capacity exhaustion and
+real disk-level ENOSPC are not claimed; V02 remains open for the remaining
+acceptance.
+
+## S1.4 reader inventory re-check + vault fixture run — 2026-12-22
+
+Read-only re-check at the current uncommitted, mixed source tree. No source
+change, deployment or commit was made by this pass.
+
+A scan of non-test `src/**/*.ts` for direct `vault-state.json` /
+`vault-entries.json` references found 90 references in 26 files. Every content
+decode still goes through the shared readers: the Rust-backed
+`vault_load_state` / `vault_parse_entries` contract (`rust-vault-adapter.ts`,
+coded `VaultStateError` / `VaultEntryError`), `vault-entry-store.ts` (`readAll`
+with fatal UTF-8 decode, `parseVaultEntries`, `withVaultReadSnapshot` pinning
+selection and decryption to one configuration snapshot) and the
+`vault-boundary.ts` facade used by CLI/HTTP/MCP/provider/boot surfaces. The
+remaining references are path resolution, existence checks (doctor, first-run,
+`config tools`, dotenv guard, `fs-permission` name checks), backup exclusions
+and configuration-journal hashes. No ad-hoc JSON parsing of vault state or
+entries was found. The HTTP vault routes reconstruct fixed failure messages via
+`vaultFailure()`; the older note about arbitrary `error.message` there no longer
+matches the source.
+
+Fixtures executed on the same tree:
+
+- TypeScript vault/credential/parity/snapshot group: 53 files, 356 tests passed
+  (includes `vault-reader-surfaces`, `vault-state-parity`, `vault-entry-parity`,
+  `vault-metadata-snapshot`, `native-vault-snapshot`, `vault-cache-lifecycle`,
+  `vault-concurrent-init`, `vault-concurrent-writers`, `vault-rotation-crash`,
+  `vault-pepper-cache-processes`, `vault-journal-migration`, `vault-journals`,
+  `vault-master-key-rotate`, `vault-master-key-rotate-corruption`,
+  `provider-vault-alias-parity`, `provider-vault-alias`, `credential-type-parity`,
+  `vault-error-surfaces`, `vault-init-result`, `vault-setup-restore-guard`,
+  `vault-provider-key.e2e`, `vault-routes.e2e`, `vault-boundary`,
+  `runtime-config-snapshot`, `rust-vault-adapter`).
+- Rust `cargo test -p memphis-vault`: 47 + 3 + 3 + 3 + 1 + 1 tests passed,
+  0 failed (private target `.memphis-autonomy-main-target`).
+
+This re-establishes the reader inventory and passing fixtures; it does not
+close the gates. S1.4/S1.7 and V01–V04/V11 acceptance remain open (V02 open
+disk-full/permission failure injection, V03 complete transport sentinel matrix,
+V04 config-generation invalidation / external pepper rotation / alias parity at
+one declared revision, the V01 config-surface reconciliation and the full V11
+launch matrix).
+
+## Setup and ordinary restore vault guard — 2026-11-17
+
+Local source only. Setup and init template publication now use the configuration
+journals and private atomic file publication. Force setup refuses detectable
+vault data, and bootstrap refuses to mint a new pepper when a vault exists
+without a matching dotenv configuration. Bootstrap preserves an existing agent
+profile and does not print credential previews.
+
+Ordinary backup restore refuses before swapping a target whose vault it could
+remove or unpair. Those archives omit vault files. The existing blank-target
+restore path remains available. Restore rejects non-round-trippable pepper
+input and will not import secret assignments from a redacted config snapshot.
+
+The isolated encrypted-v2 fixture exercises forced setup, the real init and
+bootstrap entries with missing dotenv, and restore refusal. A fresh process
+decrypts the test credential and derives the original DID from the recovered
+seed. Dotenv, vault state, entries and DID remain byte-identical. Twenty-two
+distinct targeted TypeScript tests and a shell bootstrap fixture passed. The
+shell fixture stubbed npm build and service installation. This covers the
+tested S1/V01 cases and a restore safety guard. Complete protected-set restore
+(S4/V08–V09), deployment and release acceptance remain open.
+
 ## E18-LAUNCH-PATHS — deployed 2026-10-18
 
 Codex implemented and self-reviewed the explicit runtime-root path fix. TS passed

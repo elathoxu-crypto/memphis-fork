@@ -1,5 +1,9 @@
 # Memphis plan odzyskania działania
 
+Aktualizacja z 2026-11-16: dalsze prace nad autonomią, wersje rzeczywiście
+wdrożone i pozostałe ograniczenia opisuje
+[osobna notatka kontynuacji](next-session-memphis-autonomy-2026-11-16.md).
+
 Data: 2026-10-14. Zapis na prośbę operatora: „zapisz i zapamietaj”.
 
 Najpierw przywrócić działającą instalację z istniejącymi sekretami, tożsamością
