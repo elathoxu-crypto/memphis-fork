@@ -66,7 +66,7 @@ The table retains the original October 12 estimates: 34–58 engineering days fo
 - [x] S1.1 Add a typed runtime path/config snapshot with source provenance and generation; use it from service, CLI and native configuration.
 - [x] S1.2 Reject generic mutation/unset of an initialized vault's pepper; route intentional changes through the dedicated rotation operation.
 - [x] S1.3 Implement recoverable multi-file rotation transactions: lock, stage, validate entries, flush, journal commit, recover after interrupted steps.
-- [ ] S1.4 Consolidate credential load/decrypt/state error classification behind shared Rust operations with TS/NAPI compatibility adapters; preserve vault v2 reads.
+- [x] S1.4 Consolidate credential load/decrypt/state error classification behind shared Rust operations with TS/NAPI compatibility adapters; preserve vault v2 reads.
 - [x] S1.5 Make cache invalidation respond to config generation, state identity, rotation and secret replacement. Test both same-process and fresh-process reads.
 - [x] S1.6 Honor configured custom credential references consistently in native and TS resolution.
 - [ ] S1.7 Define safe audit DTOs; remove plaintext hashes from new diagnostic events and constrain nested error serialization. Inventory legacy sensitive outputs without printing values.
@@ -86,9 +86,12 @@ The current implementer is Codex. This reconciliation was self-reviewed by Codex
 independent PR review is not claimed. Each implementation slice must record its
 actual author/reviewer and source revision in EXECUTION before being called accepted.
 S1.5, S1.6 and S1.8 are locally accepted as E18-CACHE/E18-ALIASES/E18-PROSE.
-S1.7 has deployed audit/config/wallet/H3, HTTP, atomic-write and CLI error slices.
+S1.4 is locally accepted on the 2026-12-22 reader re-check and fixture run
+(author: mavis/MiniMax Code session; self-review, no independent PR review;
+source: declared revision in EXECUTION).
+S1.7 has deployed audit/config/wallet/H3/brave, HTTP, atomic-write and CLI error slices.
 Native Debug is deployed after 475 Rust and 577 TS tests; full sentinel coverage remains.
-Next: remaining S1.4/S1.7 and V01–V04/V11 acceptance.
+Next: remaining S1.7 and V01–V04/V11 acceptance.
 
 | Order / task      | Bounded next change                                                                                                                                                                                       | Required evidence before closing                                                                                                                                                                                                                                                                                           | Existing assets to retain                                                                                                                         |
 | ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |

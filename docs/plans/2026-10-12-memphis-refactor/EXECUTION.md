@@ -1,5 +1,34 @@
 # S1–S9 execution record
 
+## E18-BRAVE — fixed search error projections (S1.7) — 2026-12-22
+
+Author: mavis (MiniMax Code session mvs_30d2d79960584f4692c6a2da6814659e);
+self-review, no independent PR review.
+
+`memphis_brave_search` no longer echoes provider error bodies or transport
+exception text in either arm:
+
+- HTTP non-2xx: `Brave Search API error: HTTP <status>` plus the fixed 401/429
+  hint only (the provider body is dropped);
+- transport or parse failure: `Brave Search failed` (exception, cause and
+  parse text are dropped).
+
+The shared contract fixture `tests/fixtures/brave-search-contract.json` was
+updated for the three error cases and is still run by both arms. TS: 3 files,
+40 tests (`brave-search`, contract, `brave-handler`); Rust: `brave_search` 10
+unit tests + 1 contract test. New assertions prove that "bad key", "too many",
+"bad query", "server boom", "ENETUNREACH" and a synthetic transport sentinel
+are not echoed.
+
+Build `npm run build` exit 0. Deployed `dist/mcp/tools/brave-search.js` and the
+rebuilt `target/debug/memphis-tui` (`e652bc1f…`); `index.node` unchanged
+(`a553a21a…`). New binary: check-only ok, stream-completion probe ALL
+EXPECTATIONS PASSED. One controlled restart: healthy after 22 s, MainPID
+382225, NRestarts=0, health checks ok, chain integrity ready 550/0, protected
+hashes unchanged, recovery list 0/0. Evidence/rollback:
+`/home/memphis/.memphis-backup-e18-brave-KMc5FZ` (`verification.json`,
+`rollback.sh`).
+
 ## Declared revision for the 2026-12-22 gate runs
 
 The gate suites executed on 2026-12-22 ran against one runtime source state.
