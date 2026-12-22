@@ -246,15 +246,15 @@ pub fn parse_payload(payload: &Value) -> Vec<BraveSearchResult> {
 }
 
 /// The refusal for a rejected request, identical in wording to the
-/// TypeScript arm.
-pub fn http_error(status: u16, body: &str) -> String {
+/// TypeScript arm. The provider body is never echoed: fixed classification
+/// only.
+pub fn http_error(status: u16) -> String {
     let hint = match status {
         401 => " (BRAVE_API_KEY rejected — check it)",
         429 => " (rate limit hit — Brave free tier is 1 query/sec)",
         _ => "",
     };
-    let head: String = body.chars().take(200).collect();
-    format!("Brave Search API error: HTTP {status}{hint} {head}")
+    format!("Brave Search API error: HTTP {status}{hint}")
 }
 
 /// The transport. Injectable so the contract test can drive the whole arm
@@ -291,23 +291,17 @@ pub fn search_with(
 
     let (status, body) = match fetcher(&url, key) {
         Ok(response) => response,
-        Err(message) => {
-            return BraveSearchOutput::failure(&input.query, format!("Brave Search failed: {message}"))
-        }
+        // Transport exception text is never projected: fixed classification only.
+        Err(_message) => return BraveSearchOutput::failure(&input.query, "Brave Search failed"),
     };
 
     if !(200..300).contains(&status) {
-        return BraveSearchOutput::failure(&input.query, http_error(status, &body));
+        return BraveSearchOutput::failure(&input.query, http_error(status));
     }
 
     let payload: Value = match serde_json::from_str(&body) {
         Ok(payload) => payload,
-        Err(error) => {
-            return BraveSearchOutput::failure(
-                &input.query,
-                format!("Brave Search failed: {error}"),
-            )
-        }
+        Err(_error) => return BraveSearchOutput::failure(&input.query, "Brave Search failed"),
     };
 
     let mut results = parse_payload(&payload);
@@ -497,7 +491,27 @@ mod tests {
         let output = search_with(&input, "BSAtest", &fetcher);
         assert_eq!(
             output.error.as_deref(),
-            Some("Brave Search API error: HTTP 401 (BRAVE_API_KEY rejected — check it) bad key")
+            Some("Brave Search API error: HTTP 401 (BRAVE_API_KEY rejected — check it)")
         );
+        assert!(
+            !output.error.as_deref().unwrap().contains("bad key"),
+            "the provider body must not be echoed"
+        );
+    }
+
+    #[test]
+    fn a_transport_failure_reports_a_fixed_message() {
+        let input = BraveSearchInput {
+            query: "x".to_string(),
+            ..Default::default()
+        };
+        let fetcher = |_: &str, _: &str| Err("connection refused: synthetic sentinel".to_string());
+        let output = search_with(&input, "BSAtest", &fetcher);
+        assert_eq!(output.error.as_deref(), Some("Brave Search failed"));
+        assert!(!output
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("synthetic sentinel"));
     }
 }

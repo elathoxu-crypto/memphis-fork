@@ -75,6 +75,7 @@ describe('runMemphisBraveSearch', () => {
     const out = await runMemphisBraveSearch({ query: 'foo' }, { BRAVE_API_KEY: 'bad-key' });
     expect(out.error).toContain('HTTP 401');
     expect(out.error).toContain('BRAVE_API_KEY rejected');
+    expect(out.error).not.toContain('Invalid key');
   });
 
   it('annotates 429 with rate-limit hint', async () => {
@@ -82,6 +83,7 @@ describe('runMemphisBraveSearch', () => {
     const out = await runMemphisBraveSearch({ query: 'foo' }, { BRAVE_API_KEY: 'k' });
     expect(out.error).toContain('HTTP 429');
     expect(out.error).toContain('rate limit');
+    expect(out.error).not.toContain('Too many requests');
   });
 
   it('returns a generic error for other HTTP failures', async () => {
@@ -90,6 +92,7 @@ describe('runMemphisBraveSearch', () => {
     expect(out.error).toContain('HTTP 500');
     expect(out.error).not.toContain('BRAVE_API_KEY rejected');
     expect(out.error).not.toContain('rate limit');
+    expect(out.error).not.toContain('server boom');
   });
 
   // ── Happy path ───────────────────────────────────────────────────────
@@ -209,12 +212,12 @@ describe('runMemphisBraveSearch', () => {
 
   // ── Network failures ─────────────────────────────────────────────────
 
-  it('returns Brave Search failed error on network exception', async () => {
+  it('returns a fixed Brave Search failed error on network exception', async () => {
     globalThis.fetch = vi.fn(async () => {
       throw new Error('ENETUNREACH');
     }) as unknown as typeof globalThis.fetch;
     const out = await runMemphisBraveSearch({ query: 'foo' }, { BRAVE_API_KEY: 'k' });
-    expect(out.error).toContain('Brave Search failed');
-    expect(out.error).toContain('ENETUNREACH');
+    expect(out.error).toBe('Brave Search failed');
+    expect(out.error).not.toContain('ENETUNREACH');
   });
 });
