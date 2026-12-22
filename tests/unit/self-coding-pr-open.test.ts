@@ -192,7 +192,8 @@ describe('memphis_self_pr_open', () => {
       { rawEnv: env, runCommand: wrappedRunner },
     );
     expect(result.ok).toBe(false);
-    expect(result.error).toContain('gh pr create failed');
+    expect(result.error).toBe('gh pr create failed');
+    expect(result.error).not.toContain('GraphQL');
   });
 
   it('returns ok=false on unknown plan id', async () => {

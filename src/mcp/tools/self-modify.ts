@@ -24,6 +24,13 @@ import { scanContent } from '../../security/content-scan.js';
 import { emitRuntimeSecurityEvent } from '../../security/runtime-security-events.js';
 import { ensureSoulManifest, loadSoulManifest } from '../../soul/manifest.js';
 
+class SelfModifyBlockedError extends Error {
+  constructor() {
+    super('Blocked self-modify content');
+    this.name = 'SelfModifyBlockedError';
+  }
+}
+
 // ── Types ────────────────────────────────────────────────────────────────────
 
 export interface SelfModifyInput {
@@ -374,7 +381,7 @@ export async function runMemphisSelfModify(
     for (const [filePath, content] of Object.entries(changes)) {
       if (!files.includes(filePath)) throw new Error(`File ${filePath} is not in the allowed list`);
       const scan = scanContent(content, 'code-change');
-      if (!scan.allowed) throw new Error(`Blocked self-modify content for ${filePath}: ${scan.reason}`);
+      if (!scan.allowed) throw new SelfModifyBlockedError();
       const fullPath = validateFilePath(filePath, workspace.worktree);
       mkdirSync(dirname(fullPath), { recursive: true });
       writeFileSync(fullPath, content, 'utf-8');
@@ -445,8 +452,8 @@ export async function runMemphisSelfModify(
     return planAware ? { ...failResult, plan_id: planId, step_idx: stepIdx } : failResult;
   } catch (err) {
     // Leave the isolated worktree intact for inspection and keep the live checkout untouched.
-    const errorMsg = err instanceof Error ? err.message : String(err);
-    const blockedByScan = errorMsg.startsWith('Blocked self-modify content');
+    const blockedByScan = err instanceof SelfModifyBlockedError;
+    const errorMsg = blockedByScan ? 'Blocked self-modify content' : 'SELF_MODIFY_FAILED';
     const currentSnapshotId = sessionRepo.getById(session.id)?.snapshotId ?? snapshotId;
     if (planAware) {
       advanceStep(

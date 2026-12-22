@@ -218,7 +218,7 @@ export function runMemphisGlob(input: MemphisGlobInput): MemphisGlobOutput {
       files: [],
       count: 0,
       truncated: false,
-      error: err instanceof Error ? err.message : String(err),
+      error: 'Glob search failed',
     };
   }
 }

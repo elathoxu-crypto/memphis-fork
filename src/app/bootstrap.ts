@@ -263,12 +263,10 @@ export async function bootstrap(): Promise<void> {
         )}\n`,
       );
     }
-  } catch (err) {
+  } catch {
     // Migration machinery crashing on boot is non-fatal; operators can
     // run the migrator manually after investigating.
-    process.stderr.write(
-      `[memphis-bootstrap] chain auto-migration crashed: ${err instanceof Error ? err.message : String(err)}\n`,
-    );
+    process.stderr.write('[memphis-bootstrap] chain auto-migration crashed: AUTO_MIGRATION_FAILED\n');
   }
 
   await runStartupSecurityGuards(process.env);
@@ -351,7 +349,6 @@ export async function bootstrap(): Promise<void> {
         action: 'chain.verify.startup',
         status: 'mitigated',
         details: {
-          message,
           chain: parsed.chain,
           block: parsed.block,
           file: parsed.file,
@@ -381,7 +378,7 @@ export async function bootstrap(): Promise<void> {
         action: 'chain.verify.startup',
         status: 'error',
         details: {
-          message,
+          reason: parsed ? `CHAIN_VERIFY_${parsed.kind.toUpperCase()}` : 'CHAIN_VERIFY_FAILED',
           parsed: parsed ?? undefined,
           known_fork_count: forks.length,
         },
@@ -405,13 +402,11 @@ export async function bootstrap(): Promise<void> {
         generatedAt: soulManifest.generatedAt,
       },
     });
-  } catch (error) {
+  } catch {
     writeSecurityAudit({
       action: 'soul.manifest.boot',
       status: 'error',
-      details: {
-        message: error instanceof Error ? error.message : 'soul manifest generation failed',
-      },
+      details: { reason: 'SOUL_MANIFEST_GENERATION_FAILED' },
     });
     // Soul manifest failure is non-fatal — runtime continues without it
   }
@@ -823,8 +818,8 @@ async function startChannelGateway(container?: {
             .map((h, i) => `${i + 1}. [${h.score.toFixed(3)}] ${h.text_preview.slice(0, 100)}`)
             .join('\n');
           return `Semantic search: "${query}" (${result.count} hits)\n${hits}`;
-        } catch (err) {
-          return `Search error: ${err instanceof Error ? err.message : String(err)}`;
+        } catch {
+          return 'Search error';
         }
       },
       onStartupContext: async (_userId, sessionTier) => {

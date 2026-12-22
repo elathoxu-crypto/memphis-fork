@@ -201,14 +201,16 @@ describe('self-modify lifecycle reliability', () => {
     const result = await runMemphisSelfModify(baseInput, deps);
 
     expect(result.status).toBe('rolled-back');
-    expect(result.rollbackReason).toContain('snapshot blew up');
+    expect(result.rollbackReason).toContain('SELF_MODIFY_FAILED');
+    expect(result.rollbackReason).not.toContain('snapshot blew up');
+    expect(JSON.stringify(result)).not.toContain('snapshot blew up');
     expect(deps.sessionRepo.updateStatus).toHaveBeenNthCalledWith(1, 'sess-1', 'approved');
     expect(deps.sessionRepo.updateStatus).toHaveBeenNthCalledWith(
       2,
       'sess-1',
       'rolled-back',
       expect.objectContaining({
-        errorMessage: 'exception: snapshot blew up',
+        errorMessage: 'exception: SELF_MODIFY_FAILED',
       }),
     );
     expect(emitRuntimeSecurityEventMock).toHaveBeenCalledWith(

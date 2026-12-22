@@ -112,6 +112,9 @@ export function runMemphisSelfPlanAdvance(
   if (typeof input.step_idx !== 'number' || !Number.isInteger(input.step_idx) || input.step_idx < 0) {
     return { ok: false, error: 'step_idx must be a non-negative integer' };
   }
+  if (!['pending', 'in_progress', 'done', 'failed', 'skipped'].includes(input.status)) {
+    return { ok: false, error: 'invalid step status' };
+  }
   let plan;
   try {
     plan = advanceStep(
@@ -124,8 +127,8 @@ export function runMemphisSelfPlanAdvance(
       },
       rawEnv,
     );
-  } catch (err) {
-    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  } catch {
+    return { ok: false, error: 'plan advance failed' };
   }
   if (!plan) {
     return {
