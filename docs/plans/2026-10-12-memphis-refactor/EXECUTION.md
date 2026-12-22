@@ -1,5 +1,74 @@
 # S1–S9 execution record
 
+## E18-MCP-ERRORS — fixed MCP/bootstrap error projections (S1.7) — 2026-12-22
+
+Author: mavis (MiniMax Code session mvs_30d2d79960584f4692c6a2da6814659e);
+self-review, no independent PR review.
+
+Remaining MCP tool error surfaces no longer serialize dependency exception
+text. `chain_verify`, `code_read`, `db`, `embed_store`, `embed_search`,
+`fs_ops`, `fs_write`, `glob`, `grep`, `health_check`, `package`, `recall`
+warnings, `schedule`, `self_plan_advance`, `self_deploy_verify`,
+`self_pr_open`, `soul_write` audit warning, `exec` spawn audit/throw,
+`git` failures, `self_modify` unexpected exceptions and
+`self_modify_auto_revert` now return fixed classifications (fs errors retain
+only the safe errno via `safeIoErrorCode`). `self_modify` keeps the dedicated
+`Blocked self-modify content` classification. `bootstrap` startup-context
+search errors, auto-migration stderr, chain-verify audit details and soul
+manifest audit details carry fixed reasons instead of raw `error.message`.
+
+A new `tests/unit/mcp-tool-error-dto.test.ts` (7 tests) drives synthetic
+sentinels through chain-verify, db, fs-ops, fs-write, grep, health-check and
+schedule failures and asserts the fixed output without the sentinel.
+Updated `mcp-tools-extended`, `mcp/tools`, `mcp/soul-tools`,
+`self-modify-lifecycle`, `self-modify-revert`, `self-coding-deploy-verify`
+and `self-coding-pr-open` expectations assert sentinel absence as well.
+
+Targeted TypeScript run: 15 files / 133 tests passed, including both new
+sentinel suites; `tsc -p tsconfig.json --noEmit` clean; scoped eslint clean.
+`npm run build` exit 0; 30 expected JS artifacts deployed; `target/debug/memphis-tui`
+(`e652bc1f…`) and `index.node` (`a553a21a…`) unchanged. Backup/rollback:
+`/home/memphis/.memphis-backup-e18-error-projection-uTfEYn`.
+
+## E18-HTTP-ERRORS — fixed HTTP/restart error projections (S1.7) — 2026-12-22
+
+Author: mavis (MiniMax Code session mvs_30d2d79960584f4692c6a2da6814659e);
+self-review, no independent PR review.
+
+HTTP routes and restart surfaces now project fixed codes instead of raw
+`error.message`: `/v1/config/{set,delete,get,list,history}`
+(`CONFIG_*_FAILED` with audit reasons), `/api/decide`
+(`DECISION_APPEND_FAILED`), `/api/{journal,recall,search}`
+(`JOURNAL_APPEND_FAILED`, `RECALL_FAILED`, `SEARCH_FAILED`),
+`/api/model-d/proposals` log warning (`MODEL_D_PERSIST_FAILED`),
+`/v1/soul/{replay,loop-step}` (`SOUL_REPLAY_FAILED`,
+`SOUL_LOOP_STEP_FAILED`), `/v1/chat/generate` queue metadata and non-AppError
+response (`CHAT_GENERATION_FAILED`), `/v1/ops/config/set` validation failure
+(fixed text) and restart passphrase-check failures on HTTP, CLI and MCP.
+HTTP response/audit payloads carry fixed reasons only.
+
+A new `tests/unit/http-route-error-dto.test.ts` (8 tests) injects a synthetic
+sentinel into chain-adapter, soul adapter, memory deps and chat
+orchestration failures, asserting fixed response/audit/log shapes and
+sentinel absence.
+
+## E18-ERROR-PROJECTION deploy and verification — 2026-12-22
+
+Both slices were deployed together from one build: service stopped, full
+`dist`/TUI/index backup taken, `npm run build` exit 0, diff limited to the 30
+expected JS artifacts, verified TUI/index restored/unchanged, service
+started. The first start hit a stale empty `data/queue.wal.lock` (mtime
+14:00, no process holding it) and the service failed four times; the stale
+lock was removed, `systemctl --user reset-failed` cleared, then started:
+MainPID 399853, ActiveState active, NRestarts=0. Health `healthy`, checks
+ok, chain integrity `ready` (559 checked, 0 invalid), `memphis chain verify
+--json` ok (10 chains, 3987 blocks), doctor 49 pass / 11 warn / 0 fail /
+zero required failures, TUI `--check-only` ok, recovery list empty, all seven
+protected files byte-identical. `queue.wal.lock` stale-lock handling remains
+a follow-up (S4/recovery robustness). Rollback: run
+`/home/memphis/.memphis-backup-e18-error-projection-uTfEYn/rollback.sh`.
+
+
 ## E18-WEB-SEARCH — fixed error projection (S1.7) — 2026-12-22
 
 Author: mavis (MiniMax Code session mvs_30d2d79960584f4692c6a2da6814659e);

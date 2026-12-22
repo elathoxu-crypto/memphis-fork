@@ -89,9 +89,12 @@ S1.5, S1.6 and S1.8 are locally accepted as E18-CACHE/E18-ALIASES/E18-PROSE.
 S1.4 is locally accepted on the 2026-12-22 reader re-check and fixture run
 (author: mavis/MiniMax Code session; self-review, no independent PR review;
 source: declared revision in EXECUTION).
-S1.7 has deployed audit/config/wallet/H3/brave, HTTP, atomic-write and CLI error slices.
-Native Debug is deployed after 475 Rust and 577 TS tests; full sentinel coverage remains.
-Next: remaining S1.7 and V01–V04/V11 acceptance.
+S1.7 has deployed audit/config/wallet/H3/brave/web-search, HTTP route,
+restart, MCP tool, atomic-write and CLI error projections (fixed codes,
+audit reasons, no raw exception text; sentinel suites added).
+Native Debug is deployed after 475 Rust and 577 TS tests; remaining legacy
+operator/diagnostic error surfaces and full sentinel coverage remain.
+Next: remaining S1.7/V01–V04/V11 acceptance and S2 reconciliation.
 
 | Order / task      | Bounded next change                                                                                                                                                                                       | Required evidence before closing                                                                                                                                                                                                                                                                                           | Existing assets to retain                                                                                                                         |
 | ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
