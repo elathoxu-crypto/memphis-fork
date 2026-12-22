@@ -35,6 +35,7 @@ export const TUI_HOST_CAPABILITIES = [
   'security.tier.set',
   'presence.snapshot',
   'system.restart',
+  'providers.diagnostic',
 ] as const;
 
 export type TuiHostCapability = (typeof TUI_HOST_CAPABILITIES)[number];

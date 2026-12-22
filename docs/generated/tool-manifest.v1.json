@@ -871,6 +871,122 @@
       }
     },
     {
+      "name": "memphis_credential_inspect",
+      "schemaVersion": 1,
+      "description": "Inspect provider credential configuration and vault metadata without decrypting or contacting the provider",
+      "tier": 0,
+      "capabilities": [
+        "read"
+      ],
+      "effect": {
+        "class": "read",
+        "sideEffecting": false,
+        "capabilities": [
+          "read"
+        ]
+      },
+      "surfaces": [
+        "gateway-mcp",
+        "gateway-inprocess"
+      ],
+      "executors": [
+        "gateway-mcp",
+        "gateway-inprocess"
+      ],
+      "policy": {
+        "evaluator": "resolveToolPolicy",
+        "tier": 0,
+        "capabilities": [
+          "read"
+        ]
+      },
+      "gatewayHidden": false,
+      "deprecated": false,
+      "deprecation": null,
+      "featureFlag": null,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "provider": {
+            "type": "string",
+            "enum": [
+              "minimax",
+              "anthropic",
+              "deepseek",
+              "glm"
+            ]
+          }
+        },
+        "required": [
+          "provider"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "additionalProperties": true,
+        "description": "Tool-specific JSON object returned by the handler. Handlers own their fields; manifest v1 keeps this schema open."
+      }
+    },
+    {
+      "name": "memphis_credential_probe",
+      "schemaVersion": 1,
+      "description": "Probe the configured provider credential locally (decrypt/authenticate state) without any network request",
+      "tier": 1,
+      "capabilities": [
+        "read"
+      ],
+      "effect": {
+        "class": "read",
+        "sideEffecting": false,
+        "capabilities": [
+          "read"
+        ]
+      },
+      "surfaces": [
+        "gateway-mcp",
+        "gateway-inprocess"
+      ],
+      "executors": [
+        "gateway-mcp",
+        "gateway-inprocess"
+      ],
+      "policy": {
+        "evaluator": "resolveToolPolicy",
+        "tier": 1,
+        "capabilities": [
+          "read"
+        ]
+      },
+      "gatewayHidden": false,
+      "deprecated": false,
+      "deprecation": null,
+      "featureFlag": null,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "provider": {
+            "type": "string",
+            "enum": [
+              "minimax",
+              "anthropic",
+              "deepseek",
+              "glm"
+            ]
+          }
+        },
+        "required": [
+          "provider"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "additionalProperties": true,
+        "description": "Tool-specific JSON object returned by the handler. Handlers own their fields; manifest v1 keeps this schema open."
+      }
+    },
+    {
       "name": "memphis_cron",
       "schemaVersion": 1,
       "description": "Manage scheduled tasks (list, add, remove, enable, disable)",
@@ -2467,6 +2583,67 @@
       "inputSchema": {
         "type": "object",
         "properties": {},
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "additionalProperties": true,
+        "description": "Tool-specific JSON object returned by the handler. Handlers own their fields; manifest v1 keeps this schema open."
+      }
+    },
+    {
+      "name": "memphis_provider_probe",
+      "schemaVersion": 1,
+      "description": "Run a bounded remote generation probe against the configured provider destination with fixed DTO and persisted quota",
+      "tier": 2,
+      "capabilities": [
+        "network",
+        "read"
+      ],
+      "effect": {
+        "class": "network",
+        "sideEffecting": true,
+        "capabilities": [
+          "network",
+          "read"
+        ]
+      },
+      "surfaces": [
+        "gateway-mcp",
+        "gateway-inprocess"
+      ],
+      "executors": [
+        "gateway-mcp",
+        "gateway-inprocess"
+      ],
+      "policy": {
+        "evaluator": "resolveToolPolicy",
+        "tier": 2,
+        "capabilities": [
+          "network",
+          "read"
+        ]
+      },
+      "gatewayHidden": false,
+      "deprecated": false,
+      "deprecation": null,
+      "featureFlag": null,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "provider": {
+            "type": "string",
+            "enum": [
+              "minimax",
+              "anthropic",
+              "deepseek",
+              "glm"
+            ]
+          }
+        },
+        "required": [
+          "provider"
+        ],
         "additionalProperties": false
       },
       "outputSchema": {

@@ -3,7 +3,14 @@ import { runMemphisRepair } from '../../../mcp/tools/repair.js';
 import { runMemphisSelfGovernanceStatus } from '../../../mcp/tools/self-governance-status.js';
 import { runMemphisSloStatus } from '../../../mcp/tools/slo-status.js';
 import { runMemphisTensorStatus } from '../../../mcp/tools/tensor-status.js';
+import { PROVIDER_DIAGNOSTIC_PROVIDERS } from '../../../providers/diagnostic-contract.js';
+import {
+  inspectCredential,
+  probeCredential,
+  probeProvider,
+} from '../../../providers/diagnostics.js';
 import { buildTool, type RuntimeToolDefinition } from '../../tool-runtime.js';
+import { requiredString } from '../input-normalization.js';
 
 export function createRuntimeHealthTools(rawEnv?: NodeJS.ProcessEnv): RuntimeToolDefinition[] {
   return [
@@ -80,6 +87,66 @@ export function createRuntimeHealthTools(rawEnv?: NodeJS.ProcessEnv): RuntimeToo
       },
       async execute(input) {
         return runMemphisRepair({ force: input.force });
+      },
+    }),
+    buildTool({
+      name: 'memphis_credential_inspect',
+      description:
+        'Inspect provider credential configuration and vault metadata without decrypting or contacting the provider',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          provider: { type: 'string', enum: [...PROVIDER_DIAGNOSTIC_PROVIDERS] },
+        },
+        required: ['provider'],
+      },
+      isConcurrencySafe: true,
+      isReadOnly: true,
+      validateInput(args) {
+        return { provider: requiredString(args, 'provider') };
+      },
+      execute(input, context) {
+        return inspectCredential(input.provider, context.rawEnv ?? rawEnv);
+      },
+    }),
+    buildTool({
+      name: 'memphis_credential_probe',
+      description:
+        'Probe the configured provider credential locally without any network request',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          provider: { type: 'string', enum: [...PROVIDER_DIAGNOSTIC_PROVIDERS] },
+        },
+        required: ['provider'],
+      },
+      isConcurrencySafe: true,
+      isReadOnly: true,
+      validateInput(args) {
+        return { provider: requiredString(args, 'provider') };
+      },
+      async execute(input, context) {
+        return probeCredential(input.provider, {}, context.rawEnv ?? rawEnv);
+      },
+    }),
+    buildTool({
+      name: 'memphis_provider_probe',
+      description:
+        'Run a bounded remote generation probe against the configured provider destination',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          provider: { type: 'string', enum: [...PROVIDER_DIAGNOSTIC_PROVIDERS] },
+        },
+        required: ['provider'],
+      },
+      isConcurrencySafe: false,
+      isReadOnly: true,
+      validateInput(args) {
+        return { provider: requiredString(args, 'provider') };
+      },
+      async execute(input, context) {
+        return probeProvider(input.provider, {}, context.rawEnv ?? rawEnv);
       },
     }),
   ];
