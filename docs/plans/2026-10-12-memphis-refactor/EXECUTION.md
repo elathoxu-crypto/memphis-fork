@@ -1,5 +1,33 @@
 # S1–S9 execution record
 
+## S2-B — MCP input schemas generated from the registry contract — 2026-12-22
+
+Author: mavis (MiniMax Code session mvs_30d2d79960584f4692c6a2da6814659e);
+self-review, no independent PR review.
+
+All 62 MCP tool registrations now use `registryMcpInputSchema(<tool>)`
+instead of 48 hand-maintained inline Zod shapes (the remaining 14 already
+did). `registryMcpInputSchema` returns the shape from `TOOL_REGISTRY` with a
+`Record<string, z.ZodAny>` compile-time view so handlers keep their existing
+runtime-validated argument access while schemas have a single source. One
+handler (`memphis_cron`) explicitly casts to its domain input type; the
+unused local `caseTypeSchema` copy was removed.
+
+`tests/unit/tool-schema-audit.test.ts` now pins MCP-vs-registry schema parity:
+zero key, required, type or constraint differences for MCP. The schema audit
+now reports 0 key/required/type mismatches and 0 MCP-vs-registry constraint
+differences; the remaining 77 constraint differences are executor-vs-registry
+only. Targeted tests: 6 files / 36 tests passed; `tsc --noEmit` clean;
+scoped eslint clean.
+
+Deploy: full backup, `npm run build` exit 0, only `dist/mcp/server.js` changed;
+TUI (`e652bc1f…`) and `index.node` (`a553a21a…`) unchanged. Restart: MainPID
+414006, active, NRestarts=0; health healthy, chain integrity ready 559/0;
+doctor 49 pass / 11 warn / 0 fail; TUI check-only ok; recovery empty; seven
+protected files byte-identical. Backup/rollback:
+`/home/memphis/.memphis-backup-s2-mcp-schemas-3zqIN6`.
+
+
 ## S2-A — versioned tool manifest and structured denials — 2026-12-22
 
 Author: mavis (MiniMax Code session mvs_30d2d79960584f4692c6a2da6814659e);

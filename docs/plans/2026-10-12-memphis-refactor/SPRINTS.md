@@ -139,7 +139,7 @@ release observation window.
 **Entry:** S1 operation/config contract stable. **Goal:** identical operations receive explainable, scoped policy decisions across surfaces.
 
 - [x] S2.1 Version the tool manifest: input/output schema, tier, capability, effect, supported surface, executor and deprecation metadata. (manifest v1 generated to `docs/generated/tool-manifest.v1.json`; output schema baseline is an open object, optional closed `ToolMeta.outputSchema` per tool.)
-- [ ] S2.2 Generate native authorization/catalog metadata, MCP schemas and docs from that contract. Validate every advertised and executable operation; reject unclassified additions.
+- [x] S2.2 Generate native authorization/catalog metadata, MCP schemas and docs from that contract. Validate every advertised and executable operation; reject unclassified additions. (manifest v1 doc + CI generator; native tier table generator; all 62 MCP schemas derived from registry with audit parity.)
 - [ ] S2.3 Replace ambiguous process-global authorization assumptions with explicit subject/session/grant context. Specify expiry, restart, logout and revocation semantics.
 - [ ] S2.4 Apply the same action policy to native dispatch, TS executor and MCP/HTTP registration while retaining deliberate surface restrictions.
 - [ ] S2.5 Return structured denial reasons and the minimum required remedy. Remove blanket advice to raise global max tier.
