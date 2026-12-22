@@ -1,5 +1,6 @@
 import Database from 'better-sqlite3';
 
+import { DEFAULT_STUCK_TURN_AGE_MS } from '../../observability/stuck-turns.js';
 import { validateOperatorPassphrase } from '../auth/operator-gate.js';
 
 export interface RecoveryTurn {
@@ -92,6 +93,89 @@ export function acknowledgeRecoveryTurn(databasePath: string, id: string, passph
       if (hasOperations) db.prepare("UPDATE operator_tool_operations SET reviewed_at=? WHERE turn_id=? AND status IN ('started','unknown') AND reviewed_at IS NULL").run(now, id);
       db.prepare('INSERT INTO operator_turn_recovery_audit (turn_id, action, actor, created_at) VALUES (?, ?, ?, ?)')
         .run(id, forceRunning ? 'acknowledge-forced' : 'acknowledge', 'local-operator', now);
+    })();
+  } finally {
+    db.close();
+  }
+}
+
+export interface AutoReconcileSummary {
+  staleRunning: number;
+  reviewedOperations: number;
+  acknowledgedTurns: number;
+}
+
+/**
+ * Unsupervised recovery reconciliation for the whole operator database.
+ *
+ * The native cockpit no longer waits for an operator passphrase after a turn
+ * ended abnormally; this is the matching CLI pass. In one transaction it:
+ *
+ * 1. demotes `running` checkpoints idle longer than the stuck-turn bound
+ *    (DEFAULT_STUCK_TURN_AGE_MS) to `interrupted`;
+ * 2. stamps `reviewed_at` on every unreviewed `started`/`unknown` operation,
+ *    except operations still owned by a live (non-stale) running turn;
+ * 3. acknowledges every `interrupted`/`blocked` turn that has no unreviewed
+ *    unsettled operation left, writing an `operator_turn_recovery_audit` row
+ *    with `actor='auto-reconcile'`.
+ *
+ * Nothing is erased: unsettled operations keep their status and only receive
+ * `reviewed_at`, so the outcome remains visibly unknown. The Rust side
+ * (`chat_session.rs::auto_reconcile_recovery`) applies the same rules for the
+ * session about to run a turn, after snapshotting the warning for the model.
+ */
+export function reconcileRecoveryAutomatically(
+  databasePath: string,
+  nowMs: number = Date.now(),
+): AutoReconcileSummary {
+  const db = new Database(databasePath, { fileMustExist: true });
+  try {
+    // The native arm may be writing a turn checkpoint right now.
+    db.pragma('busy_timeout = 2000');
+    db.exec(
+      "CREATE TABLE IF NOT EXISTS operator_turn_recovery_audit (turn_id TEXT NOT NULL, action TEXT NOT NULL, actor TEXT NOT NULL, created_at TEXT NOT NULL)",
+    );
+    const hasOperations = ensureOperationColumns(db);
+    const nowIso = new Date(nowMs).toISOString();
+    const cutoffIso = new Date(nowMs - DEFAULT_STUCK_TURN_AGE_MS).toISOString();
+    return db.transaction(() => {
+      const stale = db
+        .prepare(
+          "UPDATE operator_turn_checkpoints SET status='interrupted', updated_at=? WHERE status='running' AND updated_at IS NOT NULL AND julianday(updated_at) <= julianday(?)",
+        )
+        .run(nowIso, cutoffIso);
+      let reviewedOperations = 0;
+      if (hasOperations) {
+        reviewedOperations = db
+          .prepare(
+            "UPDATE operator_tool_operations SET reviewed_at=? WHERE reviewed_at IS NULL AND status IN ('started','unknown') AND (turn_id IS NULL OR turn_id NOT IN (SELECT id FROM operator_turn_checkpoints WHERE status='running'))",
+          )
+          .run(nowIso).changes;
+      }
+      const turns = (
+        hasOperations
+          ? db
+              .prepare(
+                "SELECT c.id FROM operator_turn_checkpoints c WHERE c.status IN ('interrupted','blocked') AND NOT EXISTS (SELECT 1 FROM operator_tool_operations o WHERE o.turn_id=c.id AND o.reviewed_at IS NULL AND o.status IN ('started','unknown'))",
+              )
+              .all()
+          : db.prepare("SELECT id FROM operator_turn_checkpoints WHERE status IN ('interrupted','blocked')").all()
+      ) as Array<{ id: string }>;
+      let acknowledgedTurns = 0;
+      for (const turn of turns) {
+        const changed = db
+          .prepare(
+            "UPDATE operator_turn_checkpoints SET status='acknowledged', updated_at=? WHERE id=? AND status IN ('interrupted','blocked')",
+          )
+          .run(nowIso, turn.id).changes;
+        if (changed === 1) {
+          acknowledgedTurns += 1;
+          db.prepare(
+            "INSERT INTO operator_turn_recovery_audit (turn_id, action, actor, created_at) VALUES (?, 'auto-reconcile', 'auto-reconcile', ?)",
+          ).run(turn.id, nowIso);
+        }
+      }
+      return { staleRunning: stale.changes, reviewedOperations, acknowledgedTurns };
     })();
   } finally {
     db.close();

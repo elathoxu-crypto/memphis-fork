@@ -6,7 +6,7 @@ import Database from 'better-sqlite3';
 import { describe, expect, it } from 'vitest';
 
 import { hashWithSalt, saveOperatorConfig } from '../../src/infra/auth/operator-gate.js';
-import { acknowledgeLegacyOperation, acknowledgeRecoveryTurn, listLegacyOperations, listRecoveryTurns, showRecoveryPartial } from '../../src/infra/runtime/turn-recovery.js';
+import { acknowledgeLegacyOperation, acknowledgeRecoveryTurn, listLegacyOperations, listRecoveryTurns, reconcileRecoveryAutomatically, showRecoveryPartial } from '../../src/infra/runtime/turn-recovery.js';
 
 const ID = 'a'.repeat(32);
 const PASSWORD = 'synthetic-recovery-passphrase';
@@ -86,5 +86,59 @@ describe('interrupted turn recovery', () => {
     expect(verify.prepare('SELECT status, reviewed_at FROM operator_tool_operations WHERE id=?').get('legacy-id'))
       .toMatchObject({ status: 'unknown', reviewed_at: expect.any(String) });
     verify.close();
+  });
+
+  it('auto-reconciles an interrupted turn with nothing unknown and leaves an audit trail', () => {
+    const file = fixture();
+    const summary = reconcileRecoveryAutomatically(file, Date.now());
+    expect(summary).toEqual({ staleRunning: 0, reviewedOperations: 0, acknowledgedTurns: 1 });
+    expect(listRecoveryTurns(file)).toEqual([]);
+    const db = new Database(file, { readonly: true });
+    expect(db.prepare('SELECT turn_id, action, actor FROM operator_turn_recovery_audit').all())
+      .toEqual([{ turn_id: ID, action: 'auto-reconcile', actor: 'auto-reconcile' }]);
+    db.close();
+  });
+
+  it('auto-reconciles unsettled operations without claiming the effect is known', () => {
+    const file = fixture();
+    const db = new Database(file);
+    db.prepare('INSERT INTO operator_tool_operations VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run('unknown-op', 'session', ID, 'memphis_exec', 'unknown', null, '2026-11-07');
+    db.close();
+    const summary = reconcileRecoveryAutomatically(file, Date.now());
+    expect(summary).toEqual({ staleRunning: 0, reviewedOperations: 1, acknowledgedTurns: 1 });
+    expect(listRecoveryTurns(file)).toEqual([]);
+    const verify = new Database(file, { readonly: true });
+    expect(verify.prepare('SELECT status, reviewed_at FROM operator_tool_operations WHERE id=?').get('unknown-op'))
+      .toMatchObject({ status: 'unknown', reviewed_at: expect.any(String) });
+    verify.close();
+  });
+
+  it('demotes and reconciles a stale running turn but leaves a live one alone', () => {
+    const now = Date.parse('2026-12-21T20:00:00Z');
+    const stale = fixture('running'); // updated_at 2026-11-07 — far beyond the 2h bound
+    const staleSummary = reconcileRecoveryAutomatically(stale, now);
+    expect(staleSummary.staleRunning).toBe(1);
+    expect(staleSummary.acknowledgedTurns).toBe(1);
+    expect(listRecoveryTurns(stale)).toEqual([]);
+
+    const live = fixture('running');
+    const db = new Database(live);
+    db.prepare('UPDATE operator_turn_checkpoints SET updated_at=?').run('2026-12-21T19:30:00+00:00');
+    db.close();
+    const liveSummary = reconcileRecoveryAutomatically(live, now);
+    expect(liveSummary).toEqual({ staleRunning: 0, reviewedOperations: 0, acknowledgedTurns: 0 });
+    expect(listRecoveryTurns(live)).toHaveLength(1);
+  });
+
+  it('reviews legacy unknown operations that have no turn', () => {
+    const file = fixture();
+    const db = new Database(file);
+    db.prepare('INSERT INTO operator_tool_operations VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run('legacy-id', 'session', null, 'memphis_exec', 'unknown', null, '2026-11-07');
+    db.close();
+    const summary = reconcileRecoveryAutomatically(file, Date.now());
+    expect(summary.reviewedOperations).toBe(1);
+    expect(listLegacyOperations(file)).toEqual([]);
   });
 });

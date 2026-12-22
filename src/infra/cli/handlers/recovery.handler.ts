@@ -2,7 +2,7 @@ import { isAbsolute, resolve } from 'node:path';
 import { emitKeypressEvents } from 'node:readline';
 
 import { resolveInstallRoot } from '../../runtime/install-root.js';
-import { acknowledgeLegacyOperation, acknowledgeRecoveryTurn, listLegacyOperations, listRecoveryTurns, showRecoveryPartial } from '../../runtime/turn-recovery.js';
+import { acknowledgeLegacyOperation, acknowledgeRecoveryTurn, listLegacyOperations, listRecoveryTurns, reconcileRecoveryAutomatically, showRecoveryPartial } from '../../runtime/turn-recovery.js';
 import type { CliContext } from '../context.js';
 import type { CommandHandler } from './command-handler.js';
 
@@ -54,7 +54,13 @@ export const recoveryCommandHandler: CommandHandler = {
       console.log(JSON.stringify({ turns, legacyOperations }, null, 2));
       return true;
     }
-    if (action !== 'acknowledge' && action !== 'acknowledge-legacy' && action !== 'show') throw new Error('use recovery list, recovery show <turn-id>, recovery acknowledge <turn-id>, or recovery acknowledge-legacy <operation-id>');
+    if (action === 'reconcile') {
+      // Unsupervised pass: close records whose outcome can no longer be
+      // verified without an operator, keeping statuses and an audit trail.
+      console.log(JSON.stringify({ action: 'reconcile', ...reconcileRecoveryAutomatically(path) }, null, 2));
+      return true;
+    }
+    if (action !== 'acknowledge' && action !== 'acknowledge-legacy' && action !== 'show') throw new Error('use recovery list, recovery show <turn-id>, recovery acknowledge <turn-id>, recovery reconcile, or recovery acknowledge-legacy <operation-id>');
     const index = context.argv.indexOf(action);
     const id = index >= 0 ? context.argv[index + 1] : undefined;
     if (!id || (action !== 'acknowledge-legacy' && !/^[0-9a-f]{32}$/.test(id))) throw new Error('recovery command requires a valid id');
