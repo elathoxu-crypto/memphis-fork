@@ -962,7 +962,7 @@ fn run_turn(
                             .trim()
                             .to_string();
                         error_trail.push((tool_call.name.clone(), first_line));
-                        let error_json = json!({ "error": error.to_string() }).to_string();
+                        let error_json = project_tool_error(&error).to_string();
                         tool_failed = true;
                         (
                             format!("error: {}", error),
@@ -1100,6 +1100,34 @@ fn classify_input(content: &str) -> PromptRiskClassification {
 ///
 /// Validation happens BEFORE any mutation, so a rejected patch leaves the
 /// in-memory document byte-identical to what was loaded.
+
+pub(crate) fn project_tool_error(error: &OperatorError) -> serde_json::Value {
+    match error {
+        OperatorError::ToolDenied {
+            message,
+            gate,
+            tool,
+            surface,
+            required_tier,
+            max_tier,
+            remedy_kind,
+            remedy_hint,
+        } => json!({
+            "error": message,
+            "code": "TOOL_DENIED",
+            "gate": gate,
+            "tool": tool,
+            "surface": surface,
+            "requiredTier": required_tier,
+            "maxTier": max_tier,
+            "remedy": {
+                "kind": remedy_kind,
+                "hint": remedy_hint,
+            },
+        }),
+        other => json!({ "error": other.to_string() }),
+    }
+}
 
 #[cfg(test)]
 mod tests {

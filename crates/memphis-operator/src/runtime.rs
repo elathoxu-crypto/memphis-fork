@@ -27,6 +27,20 @@ pub enum OperatorError {
     Cancelled,
     #[error("tool outcome unknown: {0}")]
     ToolOutcomeUnknown(String),
+    /// Structured authorization denial shared by the native dispatcher and
+    /// the model-visible tool error projection. Display text stays readable;
+    /// chat.rs projects the fields into the TOOL_DENIED DTO.
+    #[error("{message}")]
+    ToolDenied {
+        message: String,
+        gate: String,
+        tool: String,
+        surface: String,
+        required_tier: Option<u8>,
+        max_tier: Option<u8>,
+        remedy_kind: String,
+        remedy_hint: String,
+    },
     #[error("provider stream timeout: timed out reading response")]
     ProviderStreamTimeout,
     #[error("{message}")]
