@@ -1,4 +1,4 @@
-import { DEFAULT_MINIMAX_MODEL } from './minimax/config.js';
+import { DEFAULT_MINIMAX_MODEL, MINIMAX_M31_FLASH_MODEL } from './minimax/config.js';
 
 export interface ProviderCapabilities {
   name: string;
@@ -208,9 +208,20 @@ export class CapabilityMatrix {
           // "MiniMax-M3.1-Flash | 1,000,000". Confirmed live 2026-10-24:
           // a 999_209-token prompt was accepted, 1_530_000 was rejected
           // with "context window exceeds limit (2013)".
-          name: DEFAULT_MINIMAX_MODEL,
+          name: MINIMAX_M31_FLASH_MODEL,
           contextWindow: 1000000,
           maxOutputTokens: 524288,
+          supportsStreaming: true,
+          supportsFunctionCalling: true,
+          supportsVision: true,
+          supportsJson: true,
+        },
+        {
+          // The family default since 2026-12-21. M4 refuses more than
+          // 262 144 output tokens (measured against api.minimax.io).
+          name: DEFAULT_MINIMAX_MODEL,
+          contextWindow: 1000000,
+          maxOutputTokens: 262144,
           supportsStreaming: true,
           supportsFunctionCalling: true,
           supportsVision: true,

@@ -172,7 +172,7 @@ export function createConfiguredRuntimeProviders(
           name: 'deepseek',
           baseUrl: rawEnv.DEEPSEEK_API_BASE || 'https://api.deepseek.com',
           apiKey: deepseekResult.key,
-          model: rawEnv.DEEPSEEK_MODEL || 'deepseek-chat',
+          model: rawEnv.DEEPSEEK_MODEL || 'deepseek-flash',
         }),
       ),
     );

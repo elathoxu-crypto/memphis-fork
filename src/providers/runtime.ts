@@ -10,6 +10,7 @@
 import { randomUUID } from 'node:crypto';
 
 import type { ChatMessage, ChatOptions, ChatResponse, Provider } from './index.js';
+import { DEFAULT_MINIMAX_MODEL } from './minimax/config.js';
 import type { LLMProvider } from '../core/contracts/llm-provider.js';
 import { AppError } from '../core/errors.js';
 import type { GenerateInput, GenerateResult, ProviderHealth, ProviderName } from '../core/types.js';
@@ -112,9 +113,9 @@ function defaultModelForGenerateProvider(name: ProviderName): string {
     case 'ollama':
       return process.env.OLLAMA_MODEL ?? 'qwen2.5-coder:3b';
     case 'minimax':
-      return process.env.MINIMAX_MODEL ?? 'MiniMax-M3.1-Flash';
+      return process.env.MINIMAX_MODEL ?? DEFAULT_MINIMAX_MODEL;
     case 'deepseek':
-      return process.env.DEEPSEEK_MODEL ?? 'deepseek-chat';
+      return process.env.DEEPSEEK_MODEL ?? 'deepseek-flash';
   }
 }
 

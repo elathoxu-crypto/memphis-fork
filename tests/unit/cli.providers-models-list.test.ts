@@ -17,7 +17,7 @@ describe('CLI providers/models list', () => {
           MINIMAX_BASE_URL: 'https://minimax.example.test/v1',
         });
         expect(models.find((entry) => entry.provider === 'minimax')).toMatchObject({
-          model: model ?? 'MiniMax-M3.1-Flash',
+          model: model ?? 'MiniMax-M4',
           capabilities: { context_window: 1000000, supports_vision: true },
         });
       } finally {

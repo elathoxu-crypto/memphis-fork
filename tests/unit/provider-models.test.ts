@@ -37,10 +37,10 @@ describe('per-provider listModels()', () => {
     );
   });
 
-  it('Minimax exposes only the current M3 lineup', async () => {
+  it('Minimax exposes the current M4/M3.1/M3/DeepSeek-Flash lineup', async () => {
     const p = new MinimaxProvider({ apiKey: 'test' });
     const models = await p.listModels();
-    expect(models).toEqual(['MiniMax-M3.1-Flash', 'MiniMax-M3']);
+    expect(models).toEqual(['MiniMax-M4', 'MiniMax-M3.1-Flash', 'MiniMax-M3', 'DeepSeek-Flash']);
   });
 
   it('GLM exposes 4.6 + 4.5-air alongside legacy 4-flash', async () => {

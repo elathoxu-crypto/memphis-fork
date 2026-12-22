@@ -96,7 +96,7 @@ function resolveRemoteProviderConfig(
           'https://api.deepseek.com',
         ),
         apiKey: firstNonEmpty(env.DEEPSEEK_API_KEY),
-        model: firstNonEmpty(env.DEEPSEEK_MODEL) ?? 'deepseek-chat',
+        model: firstNonEmpty(env.DEEPSEEK_MODEL) ?? 'deepseek-flash',
       };
     case 'glm':
       return {

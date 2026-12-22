@@ -93,6 +93,18 @@ function minimaxCapabilities(model: string): ModelCapabilitySnapshot {
       source: 'heuristic',
     };
   }
+  // The M4 family is 1M and multimodal as well, and "MiniMax-M4"
+  // contains neither "m3" nor "m2" — a family test that only knew the
+  // old names would answer 32k for a model that takes a million
+  // tokens. DeepSeek-Flash, served by the same platform, is 1M too.
+  if (/^(minimax-)?m4([.-][a-z0-9]+)*$/i.test(model) || /^deepseek-flash$/i.test(model)) {
+    return {
+      contextWindowTokens: 1000000,
+      supportsStreaming: true,
+      supportsVision: true,
+      source: 'heuristic',
+    };
+  }
   // abab-6.5s is the shortest-context variant in the legacy abab
   // family (per old docs); keep the explicit override.
   if (normalized.includes('abab6.5s')) {
@@ -128,10 +140,21 @@ function minimaxCapabilities(model: string): ModelCapabilitySnapshot {
 
 function deepseekCapabilities(model: string): ModelCapabilitySnapshot {
   const normalized = model.toLowerCase();
+  // api.deepseek.com serves `deepseek-flash` (served by
+  // DeepSeek-V4.1-Flash) and `deepseek-v4-pro`. Both have a 1M context
+  // window; only `deepseek-flash` takes image input.
+  if (normalized.includes('v4-pro')) {
+    return {
+      contextWindowTokens: 1048576,
+      supportsStreaming: true,
+      supportsVision: false,
+      source: 'heuristic',
+    };
+  }
   return {
-    contextWindowTokens: normalized.includes('reasoner') ? 128000 : 64000,
+    contextWindowTokens: 1048576,
     supportsStreaming: true,
-    supportsVision: false,
+    supportsVision: true,
     source: 'heuristic',
   };
 }

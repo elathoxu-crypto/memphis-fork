@@ -12,6 +12,7 @@ import {
 } from '../../src/providers/index.js';
 import {
   DEFAULT_MINIMAX_MODEL,
+  MINIMAX_M31_FLASH_MODEL,
   MINIMAX_REASONING_EFFORTS,
   type MinimaxReasoningEffort,
 } from '../../src/providers/minimax/config.js';
@@ -54,11 +55,12 @@ describe('MiniMax M3.1 stable request contract', () => {
     expect(provider.defaultModel()).toBe(DEFAULT_MINIMAX_MODEL);
     expect(requests[0].url).toBe('https://api.minimax.io/v1/chat/completions');
     expect(requests[0].body).toEqual({
-      model: 'MiniMax-M3.1-Flash',
+      model: DEFAULT_MINIMAX_MODEL,
       messages: [{ role: 'user', content: 'hello' }],
       reasoning_effort: 'medium',
       max_completion_tokens: 131072,
-      reasoning_split: true,
+      // `reasoning_split` belongs to the M3.1-Flash contract; the M4 default
+      // does not send it (see MinimaxProvider.chat).
       thinking: { type: 'adaptive' },
     });
     expect(requests[0].init.signal).toBeInstanceOf(AbortSignal);
@@ -154,7 +156,9 @@ describe('MiniMax M3.1 stable request contract', () => {
 
   it('accepts the documented completion ceiling when the request fits the context', async () => {
     const { requests } = mockResponse();
-    await new MinimaxProvider({ apiKey: 'test-key', rawEnv: {} }).chat(
+    // The 524 288 ceiling is M3.1-Flash's; the family default (M4) tops out
+    // at 262 144, so pin the model this contract belongs to.
+    await new MinimaxProvider({ apiKey: 'test-key', rawEnv: {}, model: MINIMAX_M31_FLASH_MODEL }).chat(
       [{ role: 'user', content: 'hello' }],
       { maxTokens: 524288 },
     );
