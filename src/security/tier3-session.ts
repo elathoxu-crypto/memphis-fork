@@ -10,10 +10,13 @@
  *
  * Grants and revocations are audited via writeSecurityAudit().
  */
+import { randomUUID } from 'node:crypto';
+
 import {
+  TIER3_GRANT_SCOPE,
   clearPersistedSessions,
-  loadPersistedSessions,
-  persistSessions,
+  loadTier3PersistenceState,
+  persistTier3PersistenceState,
 } from './tier3-session-persistence.js';
 import { validateOperatorPassphrase } from '../infra/auth/operator-gate.js';
 import { writeSecurityAudit } from '../infra/logging/security-audit.js';
@@ -27,11 +30,19 @@ const TIER_3_WARN_LEAD_MS_DEFAULT = 5 * 60 * 1000;
 export type Tier3Surface = 'tui' | 'telegram' | 'http' | 'cli';
 
 export interface Tier3Session {
+  /** Opaque grant identifier recorded in audits. */
+  grantId: string;
+  /** Principal this grant is bound to (equals actorId in the v1 model). */
+  principal: string;
   surface: Tier3Surface;
   actorId: string;
+  /** Closed capability scope for this grant. */
+  scope: readonly string[];
   tier: 3;
   grantedAt: number;
   expiresAt: number;
+  /** Global revocation epoch under which this grant was issued. */
+  revocationVersion: number;
 }
 
 export type Tier3LifecycleEvent =
@@ -49,6 +60,9 @@ const scheduledTimers = new Map<string, { warn?: NodeJS.Timeout; expire?: NodeJS
 // survive daemon restart. Hot path operations (grant/revoke/expire)
 // mirror to disk through `persistAfterChange()` below.
 const sessions = new Map<string, Tier3Session>();
+// Global revocation epoch. Incremented by logout/revoke-all and persisted in
+// the schema-2 envelope; grants issued under an older epoch are invalid.
+let revocationVersion = 0;
 
 // Hydrate from disk on module load. Module-level side-effect is
 // intentional: importing this module is "I want tier-3 session
@@ -56,8 +70,10 @@ const sessions = new Map<string, Tier3Session>();
 // Failures swallow to empty (logged) — daemon never fails to start
 // because of a corrupt state file.
 function hydrateFromDisk(rawEnv: NodeJS.ProcessEnv = process.env): void {
-  const restored = loadPersistedSessions(rawEnv);
-  for (const session of restored) {
+  const state = loadTier3PersistenceState(rawEnv);
+  revocationVersion = state.revocationVersion;
+  for (const session of state.sessions) {
+    if (session.revocationVersion !== revocationVersion) continue;
     const key = sessionKey(session.surface, session.actorId);
     sessions.set(key, session);
     // Reschedule warn + expire timers for the restored session.
@@ -80,8 +96,11 @@ function hydrateFromDisk(rawEnv: NodeJS.ProcessEnv = process.env): void {
         action: 'tier3-hydrate',
         status: 'allowed',
         details: {
+          grantId: session.grantId,
           surface: session.surface,
           actorId: session.actorId,
+          scope: [...session.scope],
+          revocationVersion: session.revocationVersion,
           grantedAt: new Date(session.grantedAt).toISOString(),
           expiresAt: new Date(session.expiresAt).toISOString(),
           source: 'disk',
@@ -94,7 +113,7 @@ function hydrateFromDisk(rawEnv: NodeJS.ProcessEnv = process.env): void {
 hydrateFromDisk();
 
 function persistAfterChange(rawEnv: NodeJS.ProcessEnv = process.env): void {
-  persistSessions(sessions, rawEnv);
+  persistTier3PersistenceState(sessions, revocationVersion, rawEnv);
 }
 
 /**
@@ -248,13 +267,13 @@ export function requestTier3Elevation(request: Tier3ElevationRequest): Tier3Elev
   let valid: boolean;
   try {
     valid = validateOperatorPassphrase(passphrase, rawEnv);
-  } catch (error) {
-    const message = error instanceof Error ? error.message : 'rate-limited';
+  } catch {
+    const message = 'Too many failed passphrase attempts; try again later.';
     writeSecurityAudit(
       {
         action: 'tier3-deny',
         status: 'blocked',
-        details: { surface, actorId, reason: 'rate-limited', message },
+        details: { surface, actorId, reason: 'rate-limited' },
       },
       rawEnv,
     );
@@ -280,11 +299,15 @@ export function requestTier3Elevation(request: Tier3ElevationRequest): Tier3Elev
 
   const grantedAt = now();
   const session: Tier3Session = {
+    grantId: randomUUID(),
+    principal: actorId,
     surface,
     actorId,
+    scope: [TIER3_GRANT_SCOPE],
     tier: 3,
     grantedAt,
     expiresAt: grantedAt + TIER_3_TTL_MS,
+    revocationVersion,
   };
   const key = sessionKey(surface, actorId);
   sessions.set(key, session);
@@ -299,8 +322,11 @@ export function requestTier3Elevation(request: Tier3ElevationRequest): Tier3Elev
       action: 'tier3-grant',
       status: 'allowed',
       details: {
+        grantId: session.grantId,
         surface,
         actorId,
+        scope: [...session.scope],
+        revocationVersion: session.revocationVersion,
         grantedAt: new Date(grantedAt).toISOString(),
         expiresAt: new Date(session.expiresAt).toISOString(),
         ttlMs: TIER_3_TTL_MS,
@@ -325,6 +351,12 @@ export function getActiveTier3Session(
   const key = sessionKey(surface, actorId);
   const session = sessions.get(key);
   if (!session) return null;
+  if (session.revocationVersion !== revocationVersion) {
+    sessions.delete(key);
+    clearTimers(key);
+    persistAfterChange(rawEnv);
+    return null;
+  }
   return expireIfStale(session, key, rawEnv);
 }
 
@@ -349,6 +381,7 @@ export function revokeTier3Session(
       action: 'tier3-revoke',
       status: 'allowed',
       details: {
+        grantId: session.grantId,
         surface,
         actorId,
         reason,
@@ -363,6 +396,46 @@ export function revokeTier3Session(
 }
 
 /**
+ * Explicit logout / global revocation: increment the revocation epoch, drop
+ * every active grant, persist the empty state under the new epoch and audit
+ * the action. A fresh process loading the state sees no surviving grant, and
+ * any in-memory grant from an older epoch is rejected. Returns the number of
+ * revoked sessions.
+ */
+export function revokeAllTier3Sessions(
+  reason = 'operator-logout',
+  rawEnv: NodeJS.ProcessEnv = process.env,
+): number {
+  const active = [...sessions.entries()];
+  revocationVersion += 1;
+  sessions.clear();
+  for (const [key] of active) clearTimers(key);
+  persistAfterChange(rawEnv);
+  writeSecurityAudit(
+    {
+      action: 'tier3-revoke-all',
+      status: 'allowed',
+      details: {
+        reason,
+        revokedCount: active.length,
+        revocationVersion,
+        surfaces: [...new Set(active.map(([, session]) => session.surface))].sort(),
+      },
+    },
+    rawEnv,
+  );
+  for (const [, session] of active) {
+    notifyLifecycle({ kind: 'revoked', session, reason });
+  }
+  return active.length;
+}
+
+/** Current revocation epoch (for diagnostics/tests). */
+export function getTier3RevocationVersion(): number {
+  return revocationVersion;
+}
+
+/**
  * Test helper: wipe all sessions. Not exported from the package barrel —
  * only used by unit tests. Threads rawEnv so test fixtures running with
  * a tmpDir MEMPHIS_HOME (the canonical pattern in
@@ -373,7 +446,9 @@ export function __resetTier3SessionsForTests(
   rawEnv: NodeJS.ProcessEnv = process.env,
 ): void {
   sessions.clear();
-  // Wipe disk-backed state too so tests don't bleed sessions between
+  for (const key of [...scheduledTimers.keys()]) clearTimers(key);
+  revocationVersion = 0;
+  // Clear disk-backed state too so tests don't bleed sessions between
   // runs. Honors MEMPHIS_TIER3_PERSIST=0 (no-op).
   clearPersistedSessions(rawEnv);
 }
@@ -388,12 +463,17 @@ export function __seedTier3SessionForTests(
   actorId: string,
   ttlMs: number = TIER_3_TTL_MS,
 ): Tier3Session {
+  const grantedAt = Date.now();
   const session: Tier3Session = {
+    grantId: randomUUID(),
+    principal: actorId,
     surface,
     actorId,
+    scope: [TIER3_GRANT_SCOPE],
     tier: 3,
-    grantedAt: Date.now(),
-    expiresAt: Date.now() + ttlMs,
+    grantedAt,
+    expiresAt: grantedAt + ttlMs,
+    revocationVersion,
   };
   sessions.set(sessionKey(surface, actorId), session);
   return session;
@@ -409,26 +489,29 @@ export function hasAnyActiveTier3Session(rawEnv: NodeJS.ProcessEnv = process.env
   const current = now();
   let didEvict = false;
   for (const [key, session] of sessions) {
-    if (session.expiresAt > current) {
+    if (session.expiresAt > current && session.revocationVersion === revocationVersion) {
       // Persist any pending deletions before returning live signal.
       if (didEvict) persistAfterChange(rawEnv);
       return true;
     }
     sessions.delete(key);
     didEvict = true;
-    writeSecurityAudit(
-      {
-        action: 'tier3-expire',
-        status: 'allowed',
-        details: {
-          surface: session.surface,
-          actorId: session.actorId,
-          grantedAt: new Date(session.grantedAt).toISOString(),
-          expiredAt: new Date(session.expiresAt).toISOString(),
+    if (session.expiresAt <= current) {
+      writeSecurityAudit(
+        {
+          action: 'tier3-expire',
+          status: 'allowed',
+          details: {
+            grantId: session.grantId,
+            surface: session.surface,
+            actorId: session.actorId,
+            grantedAt: new Date(session.grantedAt).toISOString(),
+            expiredAt: new Date(session.expiresAt).toISOString(),
+          },
         },
-      },
-      rawEnv,
-    );
+        rawEnv,
+      );
+    }
   }
   if (didEvict) persistAfterChange(rawEnv);
   return false;
@@ -456,7 +539,7 @@ export function listActiveTier3Sessions(
   // the caller sees a stable snapshot.
   const expired: Array<[string, Tier3Session]> = [];
   for (const [key, session] of sessions) {
-    if (session.expiresAt > current) {
+    if (session.expiresAt > current && session.revocationVersion === revocationVersion) {
       active.push(session);
     } else {
       expired.push([key, session]);
@@ -464,19 +547,22 @@ export function listActiveTier3Sessions(
   }
   for (const [key, session] of expired) {
     sessions.delete(key);
-    writeSecurityAudit(
-      {
-        action: 'tier3-expire',
-        status: 'allowed',
-        details: {
-          surface: session.surface,
-          actorId: session.actorId,
-          grantedAt: new Date(session.grantedAt).toISOString(),
-          expiredAt: new Date(session.expiresAt).toISOString(),
+    if (session.expiresAt <= current) {
+      writeSecurityAudit(
+        {
+          action: 'tier3-expire',
+          status: 'allowed',
+          details: {
+            grantId: session.grantId,
+            surface: session.surface,
+            actorId: session.actorId,
+            grantedAt: new Date(session.grantedAt).toISOString(),
+            expiredAt: new Date(session.expiresAt).toISOString(),
+          },
         },
-      },
-      rawEnv,
-    );
+        rawEnv,
+      );
+    }
   }
   if (expired.length > 0) persistAfterChange(rawEnv);
   return active;
