@@ -73,8 +73,13 @@ describe('in-process tool executor', () => {
       arguments: {},
     });
 
-    expect(JSON.parse(result)).toEqual({
-      error: 'unknown tool: memphis_system_info',
+    expect(JSON.parse(result)).toMatchObject({
+      error: 'tool unavailable: memphis_system_info',
+      code: 'TOOL_DENIED',
+      gate: 'feature_disabled',
+      tool: 'memphis_system_info',
+      featureFlag: 'experimental-tools',
+      remedy: { kind: 'enable_feature' },
     });
   });
 

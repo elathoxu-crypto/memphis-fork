@@ -222,9 +222,14 @@ function parseConsentEnv(value: string | undefined, fallback: SurfaceConsent): S
   return fallback;
 }
 
+/**
+ * Fail-closed surface check. `allowUnknownTools` remains a legacy policy
+ * flag for configuration compatibility, but an unclassified tool name never
+ * passes this gate: every executable operation must have manifest metadata.
+ */
 export function isToolAllowedForSurface(toolName: string, policy: SurfacePolicy): boolean {
   const meta = getToolMeta(toolName);
-  if (!meta) return policy.allowUnknownTools;
+  if (!meta) return false;
   return meta.tier <= policy.maxToolTier;
 }
 

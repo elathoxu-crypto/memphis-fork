@@ -44,6 +44,7 @@
     "ops:rust-core:safety": "./scripts/rust-core-safety-check.sh",
     "ops:default-secret-scan": "./scripts/default-secret-scan.sh",
     "ops:sync-native-tiers": "tsx scripts/sync-native-tiers.mts",
+    "ops:sync-tool-manifest": "tsx scripts/sync-tool-manifest.mts",
     "ops:sync-site-metrics": "tsx scripts/sync-site-metrics.mts",
     "ops:mutation-gate": "tsx scripts/mutation-gate.mts",
     "ops:check-scan-parity": "tsx scripts/check-scan-parity.mts",

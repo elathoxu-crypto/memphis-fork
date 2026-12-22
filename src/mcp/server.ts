@@ -87,6 +87,7 @@ import { runMemphisWebSearch } from './tools/web-search.js';
 import { RollbackManager } from '../backup/rollback.js';
 import { stableStringify } from '../core/stable-stringify.js';
 import { resolveToolPolicy } from '../gateway/authorization.js';
+import { buildToolDenial } from '../gateway/tool-denial.js';
 import {
   TOOL_REGISTRY,
   getToolDescription,
@@ -326,7 +327,22 @@ function withScopedApprovalGate<T extends Record<string, unknown>>(
     const callerId = JSON.stringify(['mcp', subject, sessionId]);
     const execute = () =>
       withOperatorContext({ surface: 'mcp', subject, sessionId }, () => handler(args));
-    if (policy === 'deny') return pendingResult({ approved: false, reason: 'policy-denied' });
+    if (policy === 'deny') {
+      const denial = buildToolDenial({
+        error: `tool '${toolName}' is denied by operator policy`,
+        gate: 'policy_denied',
+        tool: toolName,
+        surface: 'mcp',
+        reason: 'operator policy explicitly denies this tool',
+      });
+      return pendingResult({
+        approved: false,
+        reason: 'policy-denied',
+        code: denial.code,
+        gate: denial.gate,
+        remedy: denial.remedy,
+      });
+    }
     if (policy === 'allow') return execute();
     const operationArgs = { ...args };
     delete operationArgs.approval_request_id;
@@ -344,10 +360,20 @@ function withScopedApprovalGate<T extends Record<string, unknown>>(
       // Check if it exists but isn't approved yet
       const existing = approvals.get(approvalRequestId);
       if (existing && existing.callerId === callerId) {
+        const remedy = buildToolDenial({
+          error: 'tool approval required',
+          gate: 'approval_required',
+          tool: toolName,
+          surface: 'mcp',
+          reason: 'operator approval required',
+        }).remedy;
         return pendingResult({
           approved: false,
           requestId: existing.requestId,
           state: existing.state,
+          code: 'APPROVAL_REQUIRED',
+          gate: 'approval_required',
+          remedy,
           message: `tool call ${existing.state === 'pending' ? 'still awaiting' : existing.state}: operator must approve via CLI`,
         });
       }
@@ -362,10 +388,23 @@ function withScopedApprovalGate<T extends Record<string, unknown>>(
       arguments: { ...redactForStorage(operationArgs, redactFields), _approval_binding: binding },
     });
 
+    const remedy = buildToolDenial({
+      error: 'tool approval required',
+      gate: 'approval_required',
+      tool: toolName,
+      surface: 'mcp',
+      reason: 'operator approval required',
+    }).remedy;
     return pendingResult({
       approved: false,
       requestId: request.requestId,
       state: 'pending',
+      code: 'APPROVAL_REQUIRED',
+      gate: 'approval_required',
+      remedy: {
+        ...remedy,
+        hint: `${remedy.hint} Operator: run 'memphis config tools approve-call ${request.requestId}'.`,
+      },
       message: `tool '${toolName}' requires operator approval. Request ID: ${request.requestId}. Operator: run 'memphis config tools approve-call ${request.requestId}'`,
     });
   };
