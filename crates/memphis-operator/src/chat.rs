@@ -12,17 +12,18 @@ use crate::chat_guards::{
     audit_input_classification, build_wrapped_segment, guard_model_output, sha256_hex,
 };
 use crate::chat_operations::{
-    ensure_operation_tables, record_operation_completed, record_operation_failed,
-    record_operation_started_for_turn, record_operation_unknown, unsettled_operations_summary,
+    ensure_operation_tables, record_operation_started_for_turn, record_operation_unknown,
+    unsettled_operations_summary,
 };
 use crate::chat_prompt::build_runtime_system_prompt;
 use crate::chat_session::{
-    ensure_chat_tables, incomplete_turn_summary, load_chat_rows, normalize_session_id, open_sqlite_rw,
-    persist_chat_messages_and_complete, row_to_chat_message, save_partial_turn_text, save_turn_checkpoint,
+    auto_reconcile_recovery, demote_stale_running_turns, ensure_chat_tables, incomplete_turn_summary,
+    load_chat_rows, normalize_session_id, open_sqlite_rw, persist_chat_messages_and_complete,
+    row_to_chat_message, save_partial_turn_text, save_tool_result_and_checkpoint, save_turn_checkpoint,
     transcript_from_row, MessageToPersist, RunningCheckpointGuard,
 };
 use crate::chat_streaming::{ensure_chat_not_cancelled, StreamingOutputGuard};
-use crate::chat_tool_catalog::{max_tool_tier_from_env, native_tool_definitions, tool_tier};
+use crate::chat_tool_catalog::{is_recovery_read, max_tool_tier_from_env, native_tool_definitions, tool_tier};
 use crate::chat_tool_executor::{cut_on_char_boundary, execute_native_tool, execute_native_tool_for_turn, native_tool_result_failed};
 use crate::{
     provider::{
@@ -287,6 +288,10 @@ impl OperatorRuntime {
         let conn = open_sqlite_rw(&self.config.database_path)?;
         ensure_chat_tables(&conn)?;
         ensure_operation_tables(&conn)?;
+        // Unsupervised recovery: a `running` checkpoint whose process is gone
+        // must not lock the session forever. Idle beyond the stuck-turns bound
+        // demotes it to `interrupted`; a recent row still means a live turn.
+        demote_stale_running_turns(&conn, Some(session_id.as_str()))?;
         let running: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM operator_turn_checkpoints WHERE session_id=? AND status='running')",
             [&session_id], |row| row.get(0),
@@ -413,9 +418,14 @@ impl OperatorRuntime {
         let unsettled = unsettled_operations_summary(&conn, session_id.as_str())?;
         let incomplete = incomplete_turn_summary(&conn, session_id.as_str(), &checkpoint_id)?;
         let recovery_guard = !incomplete.is_empty() || !unsettled.is_empty();
+        // The snapshot above is what this turn's model sees. Now reconcile
+        // the old records automatically: no operator passphrase gates the
+        // native cockpit. Unsettled operations stay `started`/`unknown` and
+        // only get `reviewed_at`; every reconciled turn gets an audit row.
+        auto_reconcile_recovery(&conn, Some(session_id.as_str()))?;
         if recovery_guard {
             on_chunk(ChatStreamEvent::Text(format!(
-                "[recovery] Earlier work is incomplete. Side-effecting tools are paused. Inspect it with `memphis recovery list` before operator acknowledgement.\n{incomplete}\n{unsettled}\n"
+                "[recovery] Earlier work is incomplete; its records were reconciled automatically. Verify the outcome before repeating a side effect.\n{incomplete}\n{unsettled}\n"
             )));
         }
         let user_content = if !recovery_guard { wrapped_user } else {
@@ -438,7 +448,6 @@ impl OperatorRuntime {
         // Without this, "exceeded recoverable error limit" was opaque and
         // operators had to dig through logs to know which tool failed.
         let mut error_trail: Vec<(String, String)> = Vec::new();
-        let mut blocked_by_recovery = false;
 
         // The turn body is wrapped so that EVERY exit path — provider error,
         // cancellation, loop limit, error budget — marks the operations that
@@ -488,8 +497,6 @@ impl OperatorRuntime {
             &mut tool_calls_used,
             &mut errors,
             &mut error_trail,
-            recovery_guard,
-            &mut blocked_by_recovery,
             &mut tracked_chunk,
           )
         };
@@ -537,8 +544,10 @@ impl OperatorRuntime {
 
         if turn_result.is_err() {
             save_partial_turn_text(&conn, &checkpoint_id, &partial_text, partial_truncated)?;
-            let status = if blocked_by_recovery { "blocked" } else { "interrupted" };
-            save_turn_checkpoint(&conn, &checkpoint_id, &session_id, status, &pending)?;
+            // The previous turn's guard no longer hard-blocks tools, so a
+            // failed turn is always `interrupted`; the next turn reconciles
+            // it automatically.
+            save_turn_checkpoint(&conn, &checkpoint_id, &session_id, "interrupted", &pending)?;
         }
 
         let exchange = turn_result?;
@@ -590,8 +599,6 @@ fn run_turn(
     tool_calls_used: &mut usize,
     errors: &mut usize,
     error_trail: &mut Vec<(String, String)>,
-    recovery_guard: bool,
-    blocked_by_recovery: &mut bool,
     on_chunk: &mut dyn FnMut(ChatStreamEvent),
 ) -> Result<ChatExchange, OperatorError> {
     // Context-window guard: the same protection the TypeScript gateway
@@ -768,6 +775,18 @@ fn run_turn(
                         }
                         continue;
                     }
+                    // The stream stopped with no completed answer. Flush what
+                    // the output guard was still holding back so the partial
+                    // text reaches the surface and the checkpoint save, just
+                    // as it does for a provider-declared truncation.
+                    let mut emit_partial = |text: &str| {
+                        on_chunk(ChatStreamEvent::Text(text.to_string()));
+                    };
+                    let think_tail = think_stripper.finalize();
+                    if !think_tail.is_empty() {
+                        stream_guard.push(think_tail.as_str(), &mut emit_partial);
+                    }
+                    let _ = stream_guard.finish(runtime, "rust-tui", &mut emit_partial);
                     return Err(error);
                 }
             }
@@ -785,6 +804,17 @@ fn run_turn(
             // field, scrub the accumulated content too before it gets
             // persisted to the chat history.
             completion.content = strip_think_blocks(completion.content.as_str());
+            // A provider-declared truncation (`length`, `content_filter`,
+            // `max_tokens`) is not a finished answer. Returning Err here makes
+            // the turn take the existing interrupted path: the partial text
+            // stays in the checkpoint, no assistant row is persisted as a
+            // completed answer, and no truncated tool call is executed. The
+            // operator sees the error instead of a turn that looks complete.
+            if let Some(reason) = completion.termination.incomplete_reason() {
+                return Err(OperatorError::Message(format!(
+                    "provider ended the answer early ({reason}); the partial answer was saved for operator review and the turn was not marked completed"
+                )));
+            }
             // The server reports the account limit after every turn. Keep the
             // stricter of the two values when both are known: the local
             // catalog records the share the account may actually use, the
@@ -860,21 +890,9 @@ fn run_turn(
 
             for tool_call in assistant_tool_calls {
                 ensure_chat_not_cancelled(cancel_flag)?;
-                // Model-generated call IDs cannot prove idempotence. Default
-                // unknown tools to side-effecting until the operator reviews
-                // the earlier incomplete turn.
-                let read_only = matches!(tool_call.name.as_str(),
-                    "memphis_recall" | "memphis_search" | "memphis_health" |
-                    "memphis_soul_read" | "memphis_case_query" | "memphis_vault_list" |
-                    "memphis_chain_query" | "memphis_chain_verify" | "memphis_code_read" |
-                    "memphis_grep" | "memphis_glob"
-                );
-                if recovery_guard && !read_only {
-                    *blocked_by_recovery = true;
-                    return Err(OperatorError::Message(
-                        "side-effecting tool paused: inspect `memphis recovery list` and have the operator acknowledge the earlier turn".into(),
-                    ));
-                }
+                // Read-only tools cannot leave an unknown side effect when
+                // they fail; side-effecting ones do (see the match below).
+                let read_only = is_recovery_read(tool_call.name.as_str());
                 *tool_calls_used += 1;
                 if *tool_calls_used > chat_max_tool_calls() {
                     return Err(OperatorError::Message(
@@ -911,14 +929,16 @@ fn run_turn(
                     name: tool_call.name.clone(),
                     detail: safe_tool_action_detail(&tool_call),
                 });
-                let (tool_display, tool_payload) = match execute_native_tool_for_turn(
+                let (tool_display, tool_payload, operation_status) = match execute_native_tool_for_turn(
                     runtime, &tool_call, max_tier, Some(checkpoint_id), cancel_flag,
                 ) {
                     Ok(result) => {
                         tool_failed = native_tool_result_failed(&tool_call.name, &result.1);
-                        record_operation_completed(&conn, &operation_id, &result.0)?;
-                        in_flight_operations.retain(|id| id != &operation_id);
-                        result
+                        if tool_failed {
+                            *errors += 1;
+                            error_trail.push((tool_call.name.clone(), "tool returned a failure result".into()));
+                        }
+                        (result.0, result.1, "completed")
                     }
                     Err(error @ OperatorError::ToolOutcomeUnknown(_)) => {
                         record_operation_unknown(&conn, &operation_id, "tool outcome unknown; operator review required")?;
@@ -933,8 +953,6 @@ fn run_turn(
                         )));
                     }
                     Err(error) => {
-                        record_operation_failed(&conn, &operation_id, &error.to_string())?;
-                        in_flight_operations.retain(|id| id != &operation_id);
                         *errors += 1;
                         let first_line = error
                             .to_string()
@@ -954,9 +972,23 @@ fn run_turn(
                                 None,
                                 Some(&tool_call.name),
                             ),
+                            "failed",
                         )
                     }
                 };
+
+                pending.push(MessageToPersist {
+                    role: "tool",
+                    content: tool_payload.clone(),
+                    display_content: tool_display.clone(),
+                    tool_call_id: Some(tool_call.id.clone()),
+                    tool_name: Some(tool_call.name.clone()),
+                    tool_calls_json: None,
+                    provider: None,
+                    model: None,
+                });
+                save_tool_result_and_checkpoint(conn, &operation_id, checkpoint_id, session_id, operation_status, &tool_display, pending)?;
+                in_flight_operations.retain(|id| id != &operation_id);
 
                 // Tell the surface what just ran, in the normalized
                 // form. The raw payload stays in the transcript; the
@@ -975,18 +1007,6 @@ fn run_turn(
                     failed: tool_failed,
                     elapsed_ms: tool_started.elapsed().as_millis() as u64,
                 });
-
-                pending.push(MessageToPersist {
-                    role: "tool",
-                    content: tool_payload.clone(),
-                    display_content: tool_display,
-                    tool_call_id: Some(tool_call.id.clone()),
-                    tool_name: Some(tool_call.name.clone()),
-                    tool_calls_json: None,
-                    provider: None,
-                    model: None,
-                });
-                save_turn_checkpoint(conn, checkpoint_id, session_id, "running", pending)?;
 
                 if tool_failed && *errors > chat_max_errors() {
                     let trail = error_trail
@@ -1192,6 +1212,403 @@ mod tests {
             ("DEFAULT_PROVIDER", "local-fallback"),
         ]);
         OperatorRuntime { config }
+    }
+
+    fn exercise_failed_web_read(earlier_interrupted: bool, blocked_exec: bool, fail_checkpoint: bool) {
+        use std::io::{BufRead, Read, Write};
+        use std::net::TcpListener;
+        use std::time::{Duration, Instant};
+
+        let root = temp_runtime_root("failed-web-read");
+        let marker = root.join("must-not-exist");
+        let command = format!("touch {}", marker.display());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for index in 0..if fail_checkpoint { 1 } else { 2 } {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return requests,
+                        Err(error) => panic!("fake provider accept: {error}"),
+                    }
+                };
+                stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut header = String::new();
+                let mut length = 0;
+                loop {
+                    header.clear();
+                    reader.read_line(&mut header).unwrap();
+                    if header == "\r\n" || header.is_empty() { break; }
+                    if let Some(value) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse::<usize>().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                requests.push(serde_json::from_slice::<Value>(&body).unwrap());
+                let event = if index == 0 && blocked_exec {
+                    let arguments = json!({"command": command}).to_string();
+                    json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-write","type":"function","function":{"name":"memphis_exec","arguments":arguments}}]},"finish_reason":"tool_calls"}]})
+                } else if index == 0 {
+                    json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-read","type":"function","function":{"name":"memphis_web_fetch","arguments":"{\"url\":\"not-a-url\"}"}}]},"finish_reason":"tool_calls"}]})
+                } else {
+                    json!({"choices":[{"delta":{"content":"I can try another source."},"finish_reason":"stop"}]})
+                };
+                let body = format!("data: {event}\n\ndata: [DONE]\n\n");
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+            }
+            requests
+        });
+        let config = crate::config::OperatorConfig::from_iter([
+            ("HOME", root.to_string_lossy().to_string()),
+            ("MEMPHIS_DATA_DIR", root.to_string_lossy().to_string()),
+            ("DATABASE_URL", format!("file:{}", root.join("memphis.db").display())),
+            ("DEFAULT_PROVIDER", "deepseek".to_string()),
+            ("DEEPSEEK_API_BASE", endpoint),
+            ("DEEPSEEK_API_KEY", "synthetic-key".to_string()),
+        ]);
+        let runtime = OperatorRuntime { config };
+        if earlier_interrupted || fail_checkpoint {
+            let conn = open_sqlite_rw(&root.join("memphis.db")).unwrap();
+            ensure_chat_tables(&conn).unwrap();
+            if earlier_interrupted {
+                save_turn_checkpoint(&conn, "older-turn", "web-read-fixture", "interrupted", &[]).unwrap();
+            }
+            if fail_checkpoint {
+                conn.execute_batch(r#"CREATE TRIGGER reject_result_checkpoint BEFORE UPDATE OF pending_json ON operator_turn_checkpoints WHEN instr(NEW.pending_json, '"role":"tool"') > 0 BEGIN SELECT RAISE(ABORT, 'fixture checkpoint failure'); END;"#).unwrap();
+            }
+        }
+        let result = runtime.chat(Some("web-read-fixture"), "Find a useful source", Some("deepseek"), None);
+        let requests = server.join().unwrap();
+        if blocked_exec {
+            // Unsupervised recovery: an earlier interrupted turn neither
+            // blocks the next turn nor waits for an operator passphrase. The
+            // model is warned about the incomplete history, the command runs,
+            // and the old turn is reconciled automatically with an audit row.
+            assert!(result.is_ok(), "an earlier interrupted turn must not block the next turn: {result:?}");
+            assert_eq!(requests.len(), 2, "the model must receive the tool result and continue");
+            assert!(marker.exists(), "the shell command must run under unsupervised recovery");
+            let conn = open_sqlite_rw(&root.join("memphis.db")).unwrap();
+            let status: String = conn.query_row("SELECT status FROM operator_turn_checkpoints WHERE id='older-turn'", [], |row| row.get(0)).unwrap();
+            assert_eq!(status, "acknowledged", "the earlier turn must be auto-reconciled");
+            let audit: i64 = conn.query_row("SELECT COUNT(*) FROM operator_turn_recovery_audit WHERE turn_id='older-turn' AND actor='auto-reconcile'", [], |row| row.get(0)).unwrap();
+            assert_eq!(audit, 1, "auto-reconciliation must leave an audit row");
+            return;
+        }
+        if fail_checkpoint {
+            assert!(result.is_err());
+            let conn = open_sqlite_rw(&root.join("memphis.db")).unwrap();
+            let status: String = conn.query_row("SELECT status FROM operator_tool_operations WHERE tool_name='memphis_web_fetch'", [], |row| row.get(0)).unwrap();
+            assert_eq!(status, "unknown", "a result that could not be durably saved must not be marked terminal");
+            return;
+        }
+        assert!(result.is_ok(), "failed read must not interrupt the turn: {result:?}");
+        assert_eq!(requests.len(), 2, "the model must receive the failure and continue");
+        let messages = requests[1]["messages"].as_array().unwrap();
+        assert!(messages.iter().any(|message| message["role"] == "tool" && message["content"].as_str().is_some_and(|s| s.contains("error"))), "tool failure missing from continuation");
+        let conn = open_sqlite_rw(&root.join("memphis.db")).unwrap();
+        let status: String = conn.query_row("SELECT status FROM operator_tool_operations WHERE tool_name='memphis_web_fetch'", [], |row| row.get(0)).unwrap();
+        assert_eq!(status, "failed");
+    }
+
+    #[test]
+    fn failed_web_read_is_returned_to_the_model_without_stranding_the_turn() {
+        exercise_failed_web_read(false, false, false);
+    }
+
+    #[test]
+    fn earlier_interrupted_turn_does_not_block_a_safe_web_read() {
+        exercise_failed_web_read(true, false, false);
+    }
+
+    #[test]
+    fn earlier_interrupted_turn_does_not_block_shell_effects() {
+        exercise_failed_web_read(true, true, false);
+    }
+
+    #[test]
+    fn failed_checkpoint_keeps_the_tool_outcome_unknown() {
+        exercise_failed_web_read(false, false, true);
+    }
+
+    #[test]
+    fn unfinished_operations_are_auto_reconciled_and_the_model_still_sees_the_warning() {
+        let root = temp_runtime_root("auto-reconcile");
+        let runtime = runtime_for(root.as_path());
+        let conn = open_sqlite_rw(&root.join("memphis.db")).unwrap();
+        ensure_chat_tables(&conn).unwrap();
+        ensure_operation_tables(&conn).unwrap();
+        let session = "auto-reconcile-fixture";
+        save_turn_checkpoint(&conn, "older-turn", session, "interrupted", &[]).unwrap();
+        let op_id = record_operation_started_for_turn(
+            &conn,
+            session,
+            "call-1",
+            "memphis_exec",
+            "{\"command\":\"touch /tmp/never-verified\"}",
+            Some("older-turn"),
+        )
+        .unwrap();
+        conn.execute("UPDATE operator_tool_operations SET status='unknown' WHERE id=?", [&op_id]).unwrap();
+
+        let events = std::cell::RefCell::new(Vec::new());
+        let result = runtime.chat_stream_with_cancel(
+            Some(session),
+            "continue the work",
+            Some("local-fallback"),
+            None,
+            None,
+            |event| events.borrow_mut().push(event),
+        );
+        assert!(result.is_ok(), "an unsettled earlier operation must not block the next turn: {result:?}");
+        let said: String = events
+            .borrow()
+            .iter()
+            .filter_map(|event| match event {
+                ChatStreamEvent::Text(text) => Some(text.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(said.contains("[recovery]"), "the operator surface must be told: {said}");
+        assert!(said.contains("reconciled automatically"), "the old operator-gate text must be gone: {said}");
+
+        let (status, reviewed): (String, Option<String>) = conn
+            .query_row(
+                "SELECT status, reviewed_at FROM operator_tool_operations WHERE id=?",
+                [&op_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(status, "unknown", "reconciliation must not pretend the effect is known");
+        assert!(reviewed.is_some(), "the operation must be marked reviewed");
+        let turn: String = conn
+            .query_row("SELECT status FROM operator_turn_checkpoints WHERE id='older-turn'", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(turn, "acknowledged");
+        let audit: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM operator_turn_recovery_audit WHERE turn_id='older-turn' AND actor='auto-reconcile'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(audit, 1);
+
+        let user_content: String = conn
+            .query_row(
+                "SELECT content FROM operator_chat_messages WHERE session_id=? AND role='user' ORDER BY sequence DESC LIMIT 1",
+                [session],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            user_content.contains("unsettled_operations"),
+            "the next turn's model context must carry the unsettled block: {user_content}"
+        );
+    }
+
+    #[test]
+    fn a_stale_running_turn_is_demoted_and_auto_reconciled() {
+        let root = temp_runtime_root("stale-running");
+        let runtime = runtime_for(root.as_path());
+        let conn = open_sqlite_rw(&root.join("memphis.db")).unwrap();
+        ensure_chat_tables(&conn).unwrap();
+        ensure_operation_tables(&conn).unwrap();
+        let session = "stale-running-fixture";
+        save_turn_checkpoint(&conn, "stale-turn", session, "running", &[]).unwrap();
+        let op_id = record_operation_started_for_turn(
+            &conn,
+            session,
+            "call-old",
+            "memphis_exec",
+            "{\"command\":\"true\"}",
+            Some("stale-turn"),
+        )
+        .unwrap();
+        // Two days without progress: the process that owned the turn is gone.
+        conn.execute(
+            "UPDATE operator_turn_checkpoints SET updated_at='2026-11-15T08:25:04.000000000+00:00' WHERE id='stale-turn'",
+            [],
+        )
+        .unwrap();
+        let result = runtime.chat_stream_with_cancel(
+            Some(session),
+            "continue please",
+            Some("local-fallback"),
+            None,
+            None,
+            |_| {},
+        );
+        assert!(result.is_ok(), "a stale running turn must not freeze the session: {result:?}");
+        let turn: String = conn
+            .query_row("SELECT status FROM operator_turn_checkpoints WHERE id='stale-turn'", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(turn, "acknowledged");
+        let (status, reviewed): (String, Option<String>) = conn
+            .query_row(
+                "SELECT status, reviewed_at FROM operator_tool_operations WHERE id=?",
+                [&op_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(status, "started", "reconciliation must not pretend the effect is known");
+        assert!(reviewed.is_some());
+    }
+
+    #[test]
+    fn a_recent_running_turn_still_blocks_a_new_turn_in_the_same_session() {
+        let root = temp_runtime_root("live-running");
+        let runtime = runtime_for(root.as_path());
+        let conn = open_sqlite_rw(&root.join("memphis.db")).unwrap();
+        ensure_chat_tables(&conn).unwrap();
+        ensure_operation_tables(&conn).unwrap();
+        let session = "live-running-fixture";
+        save_turn_checkpoint(&conn, "live-turn", session, "running", &[]).unwrap();
+        let result = runtime.chat_stream_with_cancel(
+            Some(session),
+            "hello",
+            Some("local-fallback"),
+            None,
+            None,
+            |_| {},
+        );
+        assert!(
+            result.unwrap_err().to_string().contains("a turn is active"),
+            "a live turn must still serialize the session"
+        );
+        let turn: String = conn
+            .query_row("SELECT status FROM operator_turn_checkpoints WHERE id='live-turn'", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(turn, "running", "a live running turn must be left alone");
+    }
+
+    /// One streamed turn against a loopback provider that sends `stream_body`
+    /// as one SSE response. Returns (turn result, surface events, durable
+    /// checkpoint status, checkpoint partial text, persisted assistant rows).
+    fn run_streamed_turn_against(
+        stream_body: &'static str,
+    ) -> (Result<ChatExchange, OperatorError>, Vec<ChatStreamEvent>, String, String, i64) {
+        use std::io::{BufRead, Read, Write};
+        use std::net::TcpListener;
+
+        let root = temp_runtime_root("stream-termination");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
+            let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+            let mut header = String::new();
+            let mut length = 0usize;
+            loop {
+                header.clear();
+                reader.read_line(&mut header).unwrap();
+                if header == "\r\n" || header.is_empty() { break; }
+                if let Some(value) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse::<usize>().unwrap();
+                }
+            }
+            let mut body = vec![0u8; length];
+            reader.read_exact(&mut body).unwrap();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                stream_body.len(),
+                stream_body
+            )
+            .unwrap();
+        });
+        let session = "stream-termination-fixture";
+        let config = crate::config::OperatorConfig::from_iter([
+            ("HOME", root.to_string_lossy().to_string()),
+            ("MEMPHIS_DATA_DIR", root.to_string_lossy().to_string()),
+            ("DATABASE_URL", format!("file:{}", root.join("memphis.db").display())),
+            ("DEFAULT_PROVIDER", "deepseek".to_string()),
+            ("DEEPSEEK_API_BASE", endpoint),
+            ("DEEPSEEK_API_KEY", "synthetic-key".to_string()),
+        ]);
+        let runtime = OperatorRuntime { config };
+        let events = std::cell::RefCell::new(Vec::new());
+        let result = runtime.chat_stream_with_cancel(
+            Some(session),
+            "Explain the partial answer",
+            Some("deepseek"),
+            None,
+            None,
+            |event| events.borrow_mut().push(event),
+        );
+        server.join().unwrap();
+        let conn = open_sqlite_rw(&root.join("memphis.db")).unwrap();
+        let (status, partial_text): (String, String) = conn
+            .query_row(
+                "SELECT status, partial_text FROM operator_turn_checkpoints WHERE session_id=? ORDER BY updated_at DESC LIMIT 1",
+                [session],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        let assistant_rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM operator_chat_messages WHERE session_id=? AND role='assistant'",
+                [session],
+                |row| row.get(0),
+            )
+            .unwrap();
+        (result, events.into_inner(), status, partial_text, assistant_rows)
+    }
+
+    #[test]
+    fn stopped_answer_still_completes_the_turn() {
+        let (result, events, status, _partial, assistant_rows) = run_streamed_turn_against(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Synthetic partial answer\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+        );
+        assert!(result.is_ok(), "a normal stop must still complete: {result:?}");
+        assert_eq!(status, "completed");
+        assert_eq!(assistant_rows, 1);
+        assert!(!events.iter().any(|event| matches!(event, ChatStreamEvent::Truncated { .. })));
+    }
+
+    #[test]
+    fn length_truncated_answer_interrupts_the_turn_instead_of_completing_it() {
+        let (result, events, status, partial_text, assistant_rows) = run_streamed_turn_against(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Synthetic partial answer\"},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n",
+        );
+        let error = result.expect_err("a `length` cut must not complete the turn");
+        assert!(error.to_string().contains("ended the answer early (length)"), "unexpected error: {error}");
+        assert_eq!(status, "interrupted", "a truncated answer must not be persisted as completed");
+        assert_eq!(assistant_rows, 0, "no assistant row may be persisted as a completed answer");
+        assert!(partial_text.contains("Synthetic partial answer"), "the partial answer must stay in the checkpoint: {partial_text:?}");
+        assert!(events.iter().any(|event| matches!(event, ChatStreamEvent::Truncated { reason } if reason == "length")), "the surface must be told the answer is partial");
+    }
+
+    #[test]
+    fn unterminated_stream_interrupts_the_turn_instead_of_completing_it() {
+        let (result, _events, status, partial_text, assistant_rows) = run_streamed_turn_against(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Synthetic partial answer\"},\"finish_reason\":null}]}\n\n",
+        );
+        let error = result.expect_err("a stream that just stops must not complete the turn");
+        assert!(error.to_string().contains("without a finish_reason"), "unexpected error: {error}");
+        assert_eq!(status, "interrupted");
+        assert_eq!(assistant_rows, 0);
+        assert!(partial_text.contains("Synthetic partial answer"), "the partial answer must stay in the checkpoint: {partial_text:?}");
+    }
+
+    #[test]
+    fn done_without_finish_reason_does_not_complete_the_turn() {
+        let (result, _events, status, _partial, assistant_rows) = run_streamed_turn_against(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Synthetic partial answer\"},\"finish_reason\":null}]}\n\ndata: [DONE]\n\n",
+        );
+        assert!(result.is_err(), "[DONE] alone is a transport delimiter, not a finished answer");
+        assert_eq!(status, "interrupted");
+        assert_eq!(assistant_rows, 0);
     }
 
     #[test]

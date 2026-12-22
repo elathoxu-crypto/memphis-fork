@@ -21,7 +21,7 @@ use serde_json::{json, Value};
 use crate::{
     provider::{
         ChatCompletion, ChatMessage, ChatRequestOptions, ChatStreamEvent, ChatToolCall,
-        ChatToolDefinition, TokenUsageSummary,
+        ChatToolDefinition, CompletionTermination, TokenUsageSummary,
     },
     OperatorConfig, OperatorError,
 };
@@ -455,6 +455,9 @@ impl CodexBridge {
                                 tool_calls: response.tool_calls,
                                 token_usage,
                                 effective_context_window: response.effective_context_window,
+                                // The bridge reports a completed response;
+                                // a premature end already fails closed above.
+                                termination: CompletionTermination::Complete,
                             });
                         }
                         BridgeEvent::Error { error } => {

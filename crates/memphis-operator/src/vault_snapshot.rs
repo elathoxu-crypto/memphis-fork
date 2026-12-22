@@ -258,4 +258,35 @@ mod tests {
         drop(connection);
         fs::remove_dir_all(root).unwrap();
     }
+
+    #[test]
+    fn native_journal_publication_io_failure_is_reported_and_recoverable() {
+        // The native side's only write on the vault configuration path is
+        // creating and locking the SQLite journals before reading state. A
+        // path blocked by a regular file must surface as a typed Vault error
+        // (no panic, no partial publication), and removing the blocker lets
+        // the same acquisition succeed.
+        let (root, config) = fixture();
+        fs::write(&config.vault_state_path, "{}").unwrap();
+        fs::write(root.join(".env.transactions"), "not a directory").unwrap();
+
+        let error = VaultReadGuard::acquire(&config, &config.vault_state_path)
+            .err()
+            .expect("an uncreatable journal path must refuse the read");
+        assert!(matches!(error, OperatorError::Vault(_)));
+        assert!(error
+            .to_string()
+            .contains("unable to acquire the vault configuration lock"));
+        assert_eq!(
+            fs::read_to_string(&config.vault_state_path).unwrap(),
+            "{}",
+            "the refused read must not publish or alter the state file"
+        );
+
+        fs::remove_file(root.join(".env.transactions")).unwrap();
+        let guard = VaultReadGuard::acquire(&config, &config.vault_state_path).unwrap();
+        assert!(!guard.0.is_empty());
+        drop(guard);
+        fs::remove_dir_all(root).unwrap();
+    }
 }

@@ -63,7 +63,8 @@ pub(crate) struct MessageToPersist {
 }
 
 /// Covers errors and panics before the normal turn-finalization path. A hard
-/// process kill still leaves `running`, which requires operator inspection.
+/// process kill still leaves `running`; the next turn demotes a stale row
+/// (see [`STALE_RUNNING_TURN_AGE_MS`]) and reconciles it automatically.
 pub(crate) struct RunningCheckpointGuard<'a> {
     conn: &'a Connection,
     id: String,
@@ -198,6 +199,51 @@ pub(crate) fn save_turn_checkpoint(
     Ok(())
 }
 
+/// Publish a terminal tool outcome and the corresponding full checkpoint as
+/// one SQLite transaction. External effects still cannot be made atomic with
+/// SQLite: if the process dies before this commits, the operation must remain
+/// started/unknown and be reconciled rather than replayed blindly.
+pub(crate) fn save_tool_result_and_checkpoint(
+    conn: &Connection,
+    operation_id: &str,
+    checkpoint_id: &str,
+    session_id: &str,
+    operation_status: &str,
+    summary: &str,
+    pending: &[MessageToPersist],
+) -> Result<(), OperatorError> {
+    if !matches!(operation_status, "completed" | "failed") {
+        return Err(OperatorError::Message("invalid terminal tool status".into()));
+    }
+    let json = serde_json::to_string(pending).map_err(|error| OperatorError::Json(error.to_string()))?;
+    if json.len() > 4 * 1024 * 1024 {
+        return Err(OperatorError::Message("turn checkpoint exceeds 4 MiB; operator review required".into()));
+    }
+    let tx = conn.unchecked_transaction().map_err(|error| OperatorError::Sqlite(error.to_string()))?;
+    let now = utc_now();
+    let operations = tx.execute(
+        "UPDATE operator_tool_operations SET status=?, result_summary=?, updated_at=? WHERE id=? AND turn_id=? AND session_id=? AND status='started'",
+        params![operation_status, summary, now, operation_id, checkpoint_id, session_id],
+    ).map_err(|error| OperatorError::Sqlite(error.to_string()))?;
+    if operations != 1 {
+        return Err(OperatorError::Message("tool operation is missing or no longer active".into()));
+    }
+    #[cfg(test)]
+    if let Some(barrier) = std::env::var_os("MEMPHIS_TEST_TOOL_TX_BARRIER") {
+        std::fs::write(barrier, b"ready").map_err(|error| OperatorError::Io(error.to_string()))?;
+        loop { std::thread::park(); }
+    }
+    let checkpoints = tx.execute(
+        "UPDATE operator_turn_checkpoints SET pending_json=?, updated_at=? WHERE id=? AND session_id=? AND status='running'",
+        params![json, now, checkpoint_id, session_id],
+    ).map_err(|error| OperatorError::Sqlite(error.to_string()))?;
+    if checkpoints != 1 {
+        return Err(OperatorError::Message("turn checkpoint is missing or no longer active".into()));
+    }
+    tx.commit().map_err(|error| OperatorError::Sqlite(error.to_string()))?;
+    Ok(())
+}
+
 pub(crate) fn incomplete_turn_summary(conn: &Connection, session_id: &str, current_turn_id: &str) -> Result<String, OperatorError> {
     let mut statement = conn.prepare(
         "SELECT id, status FROM operator_turn_checkpoints WHERE session_id=? AND id<>? AND status IN ('running','interrupted') ORDER BY updated_at DESC LIMIT 3",
@@ -224,6 +270,174 @@ pub(crate) fn incomplete_turn_summary(conn: &Connection, session_id: &str, curre
     }
     let entries = entries.join("\n");
     Ok(format!("Earlier turns have staged, incomplete progress (running may mean active or interrupted). Inspect their operations before repeating side effects.\n{entries}"))
+}
+
+/// Idle age after which a `running` checkpoint is treated as abandoned.
+///
+/// Matches the TypeScript `DEFAULT_STUCK_TURN_AGE_MS` bound used by the
+/// stuck-turns metric: `updated_at` refreshes after every assistant step,
+/// after every tool result and on partial-text saves, so two hours without
+/// progress means the process that owned the turn is gone. A recent `running`
+/// row still blocks a new turn in the same session (concurrency safety); a
+/// stale one no longer does.
+pub(crate) const STALE_RUNNING_TURN_AGE_MS: i64 = 2 * 60 * 60 * 1000;
+
+/// What one automatic reconciliation pass did. Nothing is erased: operation
+/// rows keep their `started`/`unknown` status and only receive `reviewed_at`,
+/// and reconciled turns stay in `operator_turn_checkpoints`.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct AutoReconcileReport {
+    pub stale_running: usize,
+    pub reviewed_operations: usize,
+    pub acknowledged_turns: usize,
+}
+
+fn ensure_recovery_audit_table(conn: &Connection) -> Result<(), OperatorError> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS operator_turn_recovery_audit (\
+         turn_id TEXT NOT NULL, action TEXT NOT NULL, actor TEXT NOT NULL, created_at TEXT NOT NULL)",
+    )
+    .map_err(|error| OperatorError::Sqlite(error.to_string()))
+}
+
+/// Demote `running` checkpoints whose last progress is older than
+/// [`STALE_RUNNING_TURN_AGE_MS`] to `interrupted`. Returns how many changed.
+///
+/// `owner` restricts the pass to one session; `None` covers every session
+/// (the CLI path). SQLite's `julianday` reads the stored RFC 3339 timestamps
+/// regardless of their fractional-second width.
+pub(crate) fn demote_stale_running_turns(
+    conn: &Connection,
+    owner: Option<&str>,
+) -> Result<usize, OperatorError> {
+    let cutoff =
+        (Utc::now() - chrono::Duration::milliseconds(STALE_RUNNING_TURN_AGE_MS)).to_rfc3339();
+    let changed = match owner {
+        Some(session_id) => conn.execute(
+            "UPDATE operator_turn_checkpoints SET status='interrupted', updated_at=? \
+             WHERE session_id=? AND status='running' AND updated_at IS NOT NULL \
+               AND julianday(updated_at) <= julianday(?)",
+            params![utc_now(), session_id, cutoff],
+        ),
+        None => conn.execute(
+            "UPDATE operator_turn_checkpoints SET status='interrupted', updated_at=? \
+             WHERE status='running' AND updated_at IS NOT NULL \
+               AND julianday(updated_at) <= julianday(?)",
+            params![utc_now(), cutoff],
+        ),
+    }
+    .map_err(|error| OperatorError::Sqlite(error.to_string()))?;
+    Ok(changed)
+}
+
+/// Unsupervised recovery reconciliation for one session (or all sessions).
+///
+/// The native cockpit must not freeze until an operator types a passphrase
+/// after a turn ended abnormally. In one transaction this:
+///
+/// 1. demotes stale `running` turns to `interrupted` (see
+///    [`STALE_RUNNING_TURN_AGE_MS`]);
+/// 2. stamps `reviewed_at` on every unreviewed `started`/`unknown` operation,
+///    except operations still owned by a live (non-stale) running turn;
+/// 3. acknowledges every `interrupted`/`blocked` turn that has no unreviewed
+///    unsettled operation left, writing an `operator_turn_recovery_audit` row
+///    with `actor='auto-reconcile'`.
+///
+/// The caller snapshots the unsettled operations *before* calling this and
+/// injects them into the next turn's context, so the model knows a previous
+/// side effect has no settled outcome and verifies state before repeating it.
+/// Reconciliation records that the outcome is unknown; it does not claim the
+/// effect happened or did not happen.
+pub(crate) fn auto_reconcile_recovery(
+    conn: &Connection,
+    owner: Option<&str>,
+) -> Result<AutoReconcileReport, OperatorError> {
+    let now = utc_now();
+    ensure_recovery_audit_table(conn)?;
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|error| OperatorError::Sqlite(error.to_string()))?;
+    let stale_running = demote_stale_running_turns(&tx, owner)?;
+
+    // Operations of a live running turn are left untouched; everything else
+    // that is still `started`/`unknown` gets reviewed.
+    let reviewed_operations = match owner {
+        Some(session_id) => tx.execute(
+            "UPDATE operator_tool_operations SET reviewed_at=? \
+             WHERE session_id=? AND reviewed_at IS NULL AND status IN ('started','unknown') \
+               AND (turn_id IS NULL OR turn_id NOT IN \
+                    (SELECT id FROM operator_turn_checkpoints WHERE status='running'))",
+            params![now, session_id],
+        ),
+        None => tx.execute(
+            "UPDATE operator_tool_operations SET reviewed_at=? \
+             WHERE reviewed_at IS NULL AND status IN ('started','unknown') \
+               AND (turn_id IS NULL OR turn_id NOT IN \
+                    (SELECT id FROM operator_turn_checkpoints WHERE status='running'))",
+            params![now],
+        ),
+    }
+    .map_err(|error| OperatorError::Sqlite(error.to_string()))?;
+
+    let turn_ids: Vec<String> = match owner {
+        Some(session_id) => {
+            let mut statement = tx
+                .prepare(
+                    "SELECT c.id FROM operator_turn_checkpoints c \
+                     WHERE c.session_id=? AND c.status IN ('interrupted','blocked') \
+                       AND NOT EXISTS (SELECT 1 FROM operator_tool_operations o \
+                                       WHERE o.turn_id=c.id AND o.reviewed_at IS NULL \
+                                         AND o.status IN ('started','unknown'))",
+                )
+                .map_err(|error| OperatorError::Sqlite(error.to_string()))?;
+            statement
+                .query_map(params![session_id], |row| row.get::<_, String>(0))
+                .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
+                .map_err(|error| OperatorError::Sqlite(error.to_string()))?
+        }
+        None => {
+            let mut statement = tx
+                .prepare(
+                    "SELECT c.id FROM operator_turn_checkpoints c \
+                     WHERE c.status IN ('interrupted','blocked') \
+                       AND NOT EXISTS (SELECT 1 FROM operator_tool_operations o \
+                                       WHERE o.turn_id=c.id AND o.reviewed_at IS NULL \
+                                         AND o.status IN ('started','unknown'))",
+                )
+                .map_err(|error| OperatorError::Sqlite(error.to_string()))?;
+            statement
+                .query_map([], |row| row.get::<_, String>(0))
+                .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
+                .map_err(|error| OperatorError::Sqlite(error.to_string()))?
+        }
+    };
+
+    let mut acknowledged_turns = 0usize;
+    for id in &turn_ids {
+        let changed = tx
+            .execute(
+                "UPDATE operator_turn_checkpoints SET status='acknowledged', updated_at=? \
+                 WHERE id=? AND status IN ('interrupted','blocked')",
+                params![now, id],
+            )
+            .map_err(|error| OperatorError::Sqlite(error.to_string()))?;
+        if changed == 1 {
+            acknowledged_turns += 1;
+            tx.execute(
+                "INSERT INTO operator_turn_recovery_audit (turn_id, action, actor, created_at) \
+                 VALUES (?, 'auto-reconcile', 'auto-reconcile', ?)",
+                params![id, now],
+            )
+            .map_err(|error| OperatorError::Sqlite(error.to_string()))?;
+        }
+    }
+    tx.commit()
+        .map_err(|error| OperatorError::Sqlite(error.to_string()))?;
+    Ok(AutoReconcileReport {
+        stale_running,
+        reviewed_operations,
+        acknowledged_turns,
+    })
 }
 
 pub(crate) fn load_chat_rows(
@@ -436,7 +650,82 @@ pub(crate) fn row_to_chat_message(row: &StoredChatMessage) -> Option<ChatMessage
 #[cfg(test)]
 mod checkpoint_tests {
     use super::*;
-    use crate::chat_operations::ensure_operation_tables;
+    use crate::chat_operations::{ensure_operation_tables, record_operation_started_for_turn};
+
+    fn tool_result() -> MessageToPersist {
+        MessageToPersist {
+            role: "tool", content: "fixture result".into(), display_content: "ok".into(),
+            tool_call_id: Some("call".into()), tool_name: Some("memphis_exec".into()),
+            tool_calls_json: None, provider: None, model: None,
+        }
+    }
+
+    #[test]
+    fn tool_outcome_and_checkpoint_commit_or_rollback_together() {
+        let conn = Connection::open_in_memory().unwrap();
+        ensure_chat_tables(&conn).unwrap();
+        ensure_operation_tables(&conn).unwrap();
+        save_turn_checkpoint(&conn, "turn", "session", "running", &[]).unwrap();
+        let id = record_operation_started_for_turn(&conn, "session", "call", "memphis_exec", "{}", Some("turn")).unwrap();
+        conn.execute_batch("CREATE TRIGGER reject_tool_checkpoint BEFORE UPDATE OF pending_json ON operator_turn_checkpoints BEGIN SELECT RAISE(ABORT, 'fixture failure'); END;").unwrap();
+        assert!(save_tool_result_and_checkpoint(&conn, &id, "turn", "session", "completed", "ok", &[tool_result()]).is_err());
+        let status: String = conn.query_row("SELECT status FROM operator_tool_operations WHERE id=?", [&id], |row| row.get(0)).unwrap();
+        let pending: String = conn.query_row("SELECT pending_json FROM operator_turn_checkpoints WHERE id='turn'", [], |row| row.get(0)).unwrap();
+        assert_eq!(status, "started");
+        assert_eq!(pending, "[]");
+        conn.execute_batch("DROP TRIGGER reject_tool_checkpoint;").unwrap();
+        save_tool_result_and_checkpoint(&conn, &id, "turn", "session", "completed", "ok", &[tool_result()]).unwrap();
+        let (status, pending): (String, String) = conn.query_row(
+            "SELECT o.status, c.pending_json FROM operator_tool_operations o JOIN operator_turn_checkpoints c ON c.id=o.turn_id WHERE o.id=?",
+            [&id], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert_eq!(status, "completed");
+        assert!(pending.contains("fixture result"));
+        assert!(save_tool_result_and_checkpoint(&conn, &id, "turn", "session", "completed", "again", &[tool_result()]).is_err());
+    }
+
+    #[test]
+    fn killed_transaction_retains_started_operation_without_partial_checkpoint() {
+        use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+        const CHILD: &str = "MEMPHIS_TEST_TOOL_TX_CHILD";
+        if let Ok(path) = std::env::var(CHILD) {
+            let conn = Connection::open(path).unwrap();
+            let id = std::env::var("MEMPHIS_TEST_TOOL_TX_OPERATION").unwrap();
+            let _ = save_tool_result_and_checkpoint(&conn, &id, "turn", "session", "completed", "ok", &[tool_result()]);
+            panic!("transaction barrier unexpectedly returned");
+        }
+        let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("memphis-tool-tx-kill-{unique}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("fixture.db");
+        let barrier = dir.join("barrier");
+        let conn = Connection::open(&db_path).unwrap();
+        ensure_chat_tables(&conn).unwrap();
+        ensure_operation_tables(&conn).unwrap();
+        save_turn_checkpoint(&conn, "turn", "session", "running", &[]).unwrap();
+        let id = record_operation_started_for_turn(&conn, "session", "call", "memphis_exec", "{}", Some("turn")).unwrap();
+        drop(conn);
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "chat_session::checkpoint_tests::killed_transaction_retains_started_operation_without_partial_checkpoint"])
+            .env(CHILD, &db_path)
+            .env("MEMPHIS_TEST_TOOL_TX_OPERATION", &id)
+            .env("MEMPHIS_TEST_TOOL_TX_BARRIER", &barrier)
+            .spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !barrier.exists() && Instant::now() < deadline {
+            if child.try_wait().unwrap().is_some() { break; }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let reached = barrier.exists();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(reached, "child failed to reach the transaction barrier");
+        let conn = Connection::open(&db_path).unwrap();
+        let status: String = conn.query_row("SELECT status FROM operator_tool_operations WHERE id=?", [&id], |row| row.get(0)).unwrap();
+        let pending: String = conn.query_row("SELECT pending_json FROM operator_turn_checkpoints WHERE id='turn'", [], |row| row.get(0)).unwrap();
+        assert_eq!(status, "started");
+        assert_eq!(pending, "[]");
+    }
 
     #[test]
     fn guard_marks_early_failure_interrupted_and_excludes_current_turn() {

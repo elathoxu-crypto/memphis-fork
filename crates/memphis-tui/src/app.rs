@@ -2107,6 +2107,7 @@ impl AppState {
                 self.start_telegram_send_task(client.clone(), rest);
             }
             [cmd, rest @ ..] if *cmd == "legacy" => {
+                let rest = legacy_arguments(rest);
                 if rest.is_empty() {
                     self.append_line(error_line(
                         "legacy requires a memphis CLI command. Use it only as the last-resort escape hatch, e.g. /legacy health",
@@ -5662,6 +5663,10 @@ fn parse_supported_flags(
     Ok((bools, values))
 }
 
+fn legacy_arguments(tokens: &[String]) -> &[String] {
+    if tokens.first().is_some_and(|token| token == "memphis") { &tokens[1..] } else { tokens }
+}
+
 fn legacy_cli_fallback_notice(tokens: &[String]) -> String {
     let command = if tokens.is_empty() {
         "unknown command".to_string()
@@ -5770,6 +5775,25 @@ enum RuntimeErrorPresentation {
 
 fn classify_runtime_error(error: &str) -> RuntimeErrorPresentation {
     let normalized = error.to_lowercase();
+    // An answer that ended without proof of completion is a failed turn, not
+    // budget advice: the partial text is saved and the checkpoint is
+    // `interrupted`. Keep these on the error path so the operator sees the
+    // reason verbatim and automation reports `ok: false`.
+    if contains_any(
+        normalized.as_str(),
+        &[
+            "ended the answer early",
+            "ended without a finish_reason",
+            "ended without a stop_reason",
+            "has no finish_reason",
+            "has no stop_reason",
+            "unrecognized finish_reason",
+            "unrecognized stop_reason",
+            "paused the answer",
+        ],
+    ) {
+        return RuntimeErrorPresentation::Fatal;
+    }
     if normalized.contains("tool outcome unknown") {
         return RuntimeErrorPresentation::Recoverable {
             status: "Status: tool outcome unknown",
@@ -6051,11 +6075,12 @@ fn json_string_list(value: Option<&Value>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        classify_input_route, extension_host_command_for_tokens, legacy_cli_fallback_notice,
-        split_command_tokens, styled, unsupported_tui_command_notice, ActiveCommand,
-        ActiveCommandKind, AppAction, AppState, CancelBehavior, DegradationState, LineTone,
-        ModelCapabilitySummary, MouseCaptureToast, Screen, TelegramSendOutcome, TokenUsageSummary,
-        ToolActivity, ToolOutcome, WorkerEvent, HELP_ENTRIES,
+        classify_input_route, classify_runtime_error, extension_host_command_for_tokens,
+        legacy_cli_fallback_notice, split_command_tokens, styled, unsupported_tui_command_notice,
+        ActiveCommand, ActiveCommandKind, AppAction, AppState, CancelBehavior, DegradationState,
+        LineTone, ModelCapabilitySummary, MouseCaptureToast, RuntimeErrorPresentation, Screen,
+        TelegramSendOutcome, TokenUsageSummary, ToolActivity, ToolOutcome, WorkerEvent,
+        HELP_ENTRIES,
     };
     use crate::client::{AppSnapshot, CliBridgeResult, ExtensionHostResult, MemphisClient};
     use crate::config::TuiConfig;
@@ -7817,6 +7842,15 @@ mod tests {
     }
 
     #[test]
+    fn legacy_accepts_an_optional_memphis_executable_prefix() {
+        let with_prefix = vec!["memphis".to_string(), "recovery".to_string(), "list".to_string()];
+        let without_prefix = vec!["recovery".to_string(), "list".to_string()];
+        assert_eq!(super::legacy_arguments(&with_prefix), without_prefix);
+        assert_eq!(super::legacy_arguments(&without_prefix), without_prefix);
+        assert!(super::legacy_arguments(&["memphis".to_string()]).is_empty());
+    }
+
+    #[test]
     fn help_catalog_examples_resolve_to_declared_routes() {
         for entry in HELP_ENTRIES {
             let route = classify_input_route(entry.example)
@@ -8509,6 +8543,27 @@ mod tests {
 
         assert_eq!(command.command, "security.tier.set");
         assert_eq!(command.args.get("tier").and_then(Value::as_u64), Some(2));
+    }
+
+    #[test]
+    fn incomplete_answer_errors_stay_on_the_error_path() {
+        for error in [
+            "provider ended the answer early (length); the partial answer was saved for operator review and the turn was not marked completed",
+            "provider stream ended without a finish_reason; the answer is not complete",
+            "anthropic stream ended without a stop_reason; the answer is not complete",
+            "provider ended the answer with an unrecognized finish_reason: aborted",
+        ] {
+            assert_eq!(
+                classify_runtime_error(error),
+                RuntimeErrorPresentation::Fatal,
+                "{error} must surface as an error, not as budget advice"
+            );
+        }
+        // A genuine token-ceiling message still maps to the budget banner.
+        assert!(matches!(
+            classify_runtime_error("finish_reason: length"),
+            RuntimeErrorPresentation::Recoverable { .. }
+        ));
     }
 }
 

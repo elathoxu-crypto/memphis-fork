@@ -286,6 +286,36 @@ pub struct ChatRequestOptions {
     pub minimax_max_completion_tokens: Option<u32>,
 }
 
+/// How the provider's own end-of-answer signal classifies the answer.
+///
+/// Deliberately separate from the turn status and from any objective
+/// completion: a response can end normally while the turn still fails, and a
+/// partial answer can still be useful to the operator. Only a provider
+/// signal that positively says the answer ended normally is `Complete`;
+/// `length`, `content_filter`, `max_tokens` and friends are `Truncated`.
+/// Anything else — an unknown reason, no reason at all, or a stream that
+/// closed without a terminal signal — is not proof of completion, and the
+/// providers surface it as an error instead of returning a completion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompletionTermination {
+    /// The provider's terminal signal says the answer ended normally
+    /// (`stop`, `tool_calls`, `function_call`, `end_turn`, `tool_use`, ...).
+    Complete,
+    /// The provider's terminal signal says the answer is partial
+    /// (`length`, `content_filter`, `max_tokens`, ...).
+    Truncated { reason: String },
+}
+
+impl CompletionTermination {
+    /// The provider's own reason when the answer is not a finished one.
+    pub fn incomplete_reason(&self) -> Option<&str> {
+        match self {
+            Self::Complete => None,
+            Self::Truncated { reason } => Some(reason.as_str()),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ChatCompletion {
     pub content: String,
@@ -299,6 +329,9 @@ pub struct ChatCompletion {
     /// model's declared capability. Mirrors the TypeScript provider so both
     /// surfaces trim history against the same account limit.
     pub effective_context_window: Option<u64>,
+    /// What the provider's terminal signal said about this answer. A turn
+    /// must not be persisted as completed when this is not `Complete`.
+    pub termination: CompletionTermination,
 }
 
 #[derive(Debug, Clone)]
@@ -456,6 +489,7 @@ impl ProviderRuntime {
                     tool_calls: Vec::new(),
                     token_usage: Some(estimated_text_usage(input.as_str(), content.as_str())),
                     effective_context_window: None,
+                    termination: CompletionTermination::Complete,
                 })
             }
             ProviderKind::SharedLlm | ProviderKind::DecentralizedLlm => {
@@ -540,6 +574,7 @@ impl ProviderRuntime {
                     tool_calls: Vec::new(),
                     token_usage: Some(token_usage),
                     effective_context_window: None,
+                    termination: CompletionTermination::Complete,
                 })
             }
             ProviderKind::SharedLlm | ProviderKind::DecentralizedLlm => {
@@ -694,6 +729,21 @@ impl ProviderRuntime {
             &[],
         )?;
         let message = body.get("message").cloned().unwrap_or(Value::Null);
+        // The non-streaming Ollama response is terminal only when it says so.
+        // A missing or false `done` is an unterminated answer, not a completion.
+        let termination = if body.get("done").and_then(Value::as_bool) == Some(true) {
+            if body.get("done_reason").and_then(Value::as_str) == Some("length") {
+                CompletionTermination::Truncated {
+                    reason: "length".to_string(),
+                }
+            } else {
+                CompletionTermination::Complete
+            }
+        } else {
+            return Err(OperatorError::Message(
+                "ollama response is not terminal (done != true)".to_string(),
+            ));
+        };
         Ok(ChatCompletion {
             content: message
                 .get("content")
@@ -716,6 +766,7 @@ impl ProviderRuntime {
                 ))
             }),
             effective_context_window: None,
+            termination,
         })
     }
 
@@ -771,6 +822,7 @@ impl ProviderRuntime {
         let mut tool_calls = Vec::new();
         let mut token_usage = None;
         let mut last_emitted_usage = None;
+        let mut finished = false;
 
         for line in reader.lines() {
             ensure_not_cancelled(cancel_flag)?;
@@ -816,8 +868,20 @@ impl ProviderRuntime {
                 .and_then(Value::as_bool)
                 .unwrap_or(false)
             {
+                if payload.get("done_reason").and_then(Value::as_str) == Some("length") {
+                    return Err(OperatorError::Message(
+                        "ollama stream reached the output limit before completing".to_string(),
+                    ));
+                }
+                finished = true;
                 break;
             }
+        }
+
+        if !finished {
+            return Err(OperatorError::Message(
+                "ollama stream ended without a terminal response".to_string(),
+            ));
         }
 
         let token_usage = token_usage.or_else(|| {
@@ -840,6 +904,7 @@ impl ProviderRuntime {
             tool_calls,
             token_usage,
             effective_context_window: None,
+            termination: CompletionTermination::Complete,
         })
     }
 
@@ -872,8 +937,8 @@ impl ProviderRuntime {
             provider_messages
         };
 
-        if self.kind == ProviderKind::Minimax && is_minimax_m31_flash(model) {
-            let reserved_output_tokens = u64::from(minimax_flash_max_completion_tokens(opts));
+        if self.kind == ProviderKind::Minimax && uses_minimax_thinking_payload(model) {
+            let reserved_output_tokens = u64::from(minimax_flash_max_completion_tokens(model, opts));
             check_minimax_context_budget(model, &all_messages, tools, reserved_output_tokens)?;
         }
 
@@ -891,6 +956,22 @@ impl ProviderRuntime {
             .and_then(|choice| choice.get("message"))
             .cloned()
             .unwrap_or(Value::Null);
+        let finish_reason = body
+            .get("choices")
+            .and_then(Value::as_array)
+            .and_then(|choices| choices.first())
+            .and_then(|choice| choice.get("finish_reason"))
+            .and_then(Value::as_str)
+            .filter(|reason| !reason.is_empty());
+        let termination = match finish_reason {
+            Some(reason) => classify_openai_finish_reason(reason)?,
+            None => {
+                return Err(OperatorError::Message(
+                    "provider response has no finish_reason; the answer is not complete"
+                        .to_string(),
+                ));
+            }
+        };
         Ok(ChatCompletion {
             content: message
                 .get("content")
@@ -916,6 +997,7 @@ impl ProviderRuntime {
                 ))
             }),
             effective_context_window: None,
+            termination,
         })
     }
 
@@ -974,6 +1056,10 @@ impl ProviderRuntime {
         let mut tool_call_accumulators = Vec::new();
         let mut token_usage = None;
         let mut last_emitted_usage = None;
+        // The provider's own end-of-answer signal. Classified once the
+        // stream ends; `[DONE]` or a clean EOF alone is not proof that the
+        // answer is finished.
+        let mut finish_reason_seen: Option<String> = None;
 
         loop {
             if let Err(error) = ensure_not_cancelled(cancel_flag) {
@@ -1069,7 +1155,11 @@ impl ProviderRuntime {
                 .and_then(|choices| choices.first())
                 .and_then(|choice| choice.get("finish_reason"))
                 .and_then(Value::as_str)
+                .filter(|reason| !reason.is_empty())
             {
+                // Remember the provider's own end-of-answer signal; the
+                // termination is classified once, after the stream ends.
+                finish_reason_seen = Some(finish_reason.to_string());
                 // `tool_calls` is a *normal* end of an assistant turn:
                 // the model finished and asked for tools. It is not
                 // truncation and must never be reported as such.
@@ -1089,6 +1179,19 @@ impl ProviderRuntime {
         }
 
         on_event(ChatStreamEvent::StreamStats(reader.get_ref().snapshot(false)));
+        // Completion requires a recognized terminal finish_reason. A clean
+        // EOF or `[DONE]` with no reason proves only that the transport
+        // stopped, not that the answer is finished — that is a provider
+        // failure, not a completed turn.
+        let termination = match finish_reason_seen.as_deref() {
+            Some(reason) => classify_openai_finish_reason(reason)?,
+            None => {
+                return Err(OperatorError::Message(
+                    "provider stream ended without a finish_reason; the answer is not complete"
+                        .to_string(),
+                ));
+            }
+        };
         let token_usage = token_usage.or_else(|| {
             Some(estimated_chat_usage(
                 messages,
@@ -1109,6 +1212,7 @@ impl ProviderRuntime {
             tool_calls: finalize_stream_tool_calls(tool_call_accumulators),
             token_usage,
             effective_context_window: None,
+            termination,
         })
     }
 
@@ -1163,6 +1267,19 @@ impl ProviderRuntime {
             ))
         });
 
+        let stop_reason = body
+            .get("stop_reason")
+            .and_then(Value::as_str)
+            .filter(|reason| !reason.is_empty());
+        let termination = match stop_reason {
+            Some(reason) => classify_anthropic_stop_reason(reason)?,
+            None => {
+                return Err(OperatorError::Message(
+                    "anthropic response has no stop_reason; the answer is not complete"
+                        .to_string(),
+                ));
+            }
+        };
         Ok(ChatCompletion {
             content,
             reasoning_content: None,
@@ -1175,6 +1292,7 @@ impl ProviderRuntime {
             tool_calls,
             token_usage,
             effective_context_window: None,
+            termination,
         })
     }
 
@@ -1238,6 +1356,9 @@ impl ProviderRuntime {
         let mut current_tool_index: Option<usize> = None;
         let mut token_usage = None;
         let mut last_emitted_usage = None;
+        // Anthropic's terminal reason arrives inside `message_delta.delta`;
+        // `message_stop` alone is a transport delimiter.
+        let mut stop_reason_seen: Option<String> = None;
 
         for line in reader.lines() {
             ensure_not_cancelled(cancel_flag)?;
@@ -1341,6 +1462,14 @@ impl ProviderRuntime {
                     current_tool_index = None;
                 }
                 "message_delta" => {
+                    if let Some(stop_reason) = payload
+                        .get("delta")
+                        .and_then(|delta| delta.get("stop_reason"))
+                        .and_then(Value::as_str)
+                        .filter(|reason| !reason.is_empty())
+                    {
+                        stop_reason_seen = Some(stop_reason.to_string());
+                    }
                     if let Some(usage_val) = payload.get("usage") {
                         let output_tokens = usage_val
                             .get("output_tokens")
@@ -1368,6 +1497,19 @@ impl ProviderRuntime {
             }
         }
 
+        // `message_stop` is a transport delimiter; completion needs a
+        // recognized stop_reason. No stop_reason means the answer was cut
+        // off before the provider said how it ended.
+        let termination = match stop_reason_seen.as_deref() {
+            Some(reason) => classify_anthropic_stop_reason(reason)?,
+            None => {
+                return Err(OperatorError::Message(
+                    "anthropic stream ended without a stop_reason; the answer is not complete"
+                        .to_string(),
+                ));
+            }
+        };
+
         let token_usage = token_usage.or_else(|| {
             Some(estimated_chat_usage(
                 messages,
@@ -1388,6 +1530,7 @@ impl ProviderRuntime {
             tool_calls: finalize_stream_tool_calls(tool_call_accumulators),
             token_usage,
             effective_context_window: None,
+            termination,
         })
     }
 
@@ -1508,12 +1651,19 @@ impl ProviderRuntime {
                 .fetch_ollama_models()
                 .unwrap_or_else(|_| vec![self.default_model.clone()]),
             ProviderKind::Minimax => vec![
-                // Officially available LLMs as of 2026-10-24. Retired M2.x
-                // ids remain usable only when explicitly configured.
+                // Served by api.minimax.io as of 2026-12-21 (the account's
+                // own /v1/models list). Retired M2.x ids remain usable
+                // only when explicitly configured.
+                MINIMAX_M4_MODEL.to_string(),
                 MINIMAX_M31_FLASH_MODEL.to_string(),
                 "MiniMax-M3".to_string(),
+                MINIMAX_DEEPSEEK_FLASH_MODEL.to_string(),
             ],
-            ProviderKind::Deepseek => vec![self.default_model.clone()],
+            ProviderKind::Deepseek => vec![
+                "deepseek-flash".to_string(),
+                "deepseek-v4-pro".to_string(),
+                self.default_model.clone(),
+            ],
             ProviderKind::Glm => vec![
                 self.default_model.clone(),
                 "glm-4".to_string(),
@@ -1592,7 +1742,18 @@ impl ProviderRuntime {
                 Some(minimax_context_window_tokens(&normalized)),
                 minimax_supports_vision(&normalized),
             ),
-            ProviderKind::Deepseek => (Some(64000), false),
+            ProviderKind::Deepseek => {
+                // api.deepseek.com serves `deepseek-flash` (served by
+                // DeepSeek-V4.1-Flash) and `deepseek-v4-pro`. Both have a
+                // 1M context window and a 384K output limit; only
+                // `deepseek-flash` takes image input.
+                let normalized = model.to_ascii_lowercase();
+                if normalized.contains("v4-pro") {
+                    (Some(1_048_576), false)
+                } else {
+                    (Some(1_048_576), true)
+                }
+            }
             ProviderKind::Glm => (
                 Some(glm_context_window_tokens(&normalized)),
                 openai_compatible_supports_vision(&normalized),
@@ -1654,7 +1815,15 @@ fn minimax_supports_vision(model: &str) -> bool {
     // The configured model arrives from .env as "MiniMax-M3.1-Flash"
     // (capitalised), so a case-sensitive `contains("m3")` would miss it —
     // exactly the class of bug that left the M3 family on the 16k branch.
-    model.to_ascii_lowercase().contains("m3")
+    //
+    // MiniMax-M4 and DeepSeek-Flash are multimodal as well: M4 takes
+    // text, image and video, DeepSeek-Flash text and image (the
+    // MiniMax platform's model matrix). Measured live 2026-12-21: a
+    // 1x1 red PNG sent to each came back described correctly.
+    let normalized = model.trim().to_ascii_lowercase();
+    normalized.contains("m3")
+        || normalized.starts_with("minimax-m4")
+        || normalized.starts_with("deepseek-flash")
 }
 
 fn minimax_context_window_tokens(model: &str) -> u32 {
@@ -1679,8 +1848,15 @@ fn minimax_context_window_tokens(model: &str) -> u32 {
     // `minimaxCapabilities` in src/providers/model-capabilities.ts, so
     // point releases and preview suffixes inherit the family's window
     // without needing a table update for every release.
-    let normalized = model.to_ascii_lowercase();
-    if normalized.contains("m3") {
+    let normalized = model.trim().to_ascii_lowercase();
+    // The M4 family is 1M as well, and "MiniMax-M4" contains neither
+    // "m3" nor "m2" — so a family test that only knew the old names
+    // would answer 16_384 for a model that takes a million tokens.
+    // DeepSeek-Flash on the same endpoint is 1M too.
+    if normalized.contains("m3")
+        || normalized.starts_with("minimax-m4")
+        || normalized.starts_with("deepseek-flash")
+    {
         1_000_000
     } else if normalized.contains("m2") {
         204_800
@@ -2017,7 +2193,7 @@ pub fn resolve_provider(
                 api_key,
                 api_key_missing_hint,
                 default_model: normalize_minimax_model_id(
-                    config.env("MINIMAX_MODEL").unwrap_or(MINIMAX_M31_FLASH_MODEL),
+                    config.env("MINIMAX_MODEL").unwrap_or(MINIMAX_M4_MODEL),
                 ),
                 timeout_ms: minimax_timeout_ms,
             })
@@ -2037,7 +2213,7 @@ pub fn resolve_provider(
                 api_key_missing_hint,
                 default_model: config
                     .env("DEEPSEEK_MODEL")
-                    .unwrap_or("deepseek-chat")
+                    .unwrap_or("deepseek-flash")
                     .to_string(),
                 timeout_ms,
             })
@@ -2159,8 +2335,52 @@ fn build_tools_json(tools: &[ChatToolDefinition]) -> Vec<Value> {
 }
 
 const MINIMAX_M31_FLASH_MODEL: &str = "MiniMax-M3.1-Flash";
+const MINIMAX_M4_MODEL: &str = "MiniMax-M4";
+/// DeepSeek V4.1 Flash, served by MiniMax's platform as a third-party
+/// model (the operator's M Plan includes it).
+const MINIMAX_DEEPSEEK_FLASH_MODEL: &str = "DeepSeek-Flash";
 const MINIMAX_M3_RECOMMENDED_COMPLETION_TOKENS: u32 = 131_072;
 const MINIMAX_M3_MAX_COMPLETION_TOKENS: u32 = 524_288;
+
+/// Per-model output ceiling, in tokens.
+///
+/// MiniMax serves several model families from one endpoint and they do
+/// not share a ceiling: M4 refuses more than 262 144 output tokens
+/// ("invalid params, model[MiniMax-M4] does not support max tokens >
+/// 262144 (2013)"), DeepSeek-Flash refuses more than 393 216, and
+/// M3.1-Flash allows 524 288. Measured against api.minimax.io on
+/// 2026-12-21.
+///
+/// A shared ceiling would let a request the provider rejects through the
+/// local clamp, so the clamp follows the model.
+fn minimax_output_ceiling(model: &str) -> u32 {
+    let normalized = model.trim().to_ascii_lowercase();
+    if normalized.starts_with("minimax-m4") {
+        262_144
+    } else if normalized.starts_with("deepseek-flash") {
+        393_216
+    } else {
+        MINIMAX_M3_MAX_COMPLETION_TOKENS
+    }
+}
+
+/// True for the models that take the adaptive-thinking request shape
+/// (`thinking: { type: "adaptive" }` plus an explicit reasoning effort and
+/// `max_completion_tokens`).
+///
+/// MiniMax-M3.1-Flash always did, and MiniMax-M4 needs it: on the
+/// legacy shape (temperature + max_tokens) M4 answers with no reasoning
+/// content at all (measured 2026-12-21: 3 completion tokens, no
+/// reasoning_content), because that shape never asks for thinking.
+/// DeepSeek-Flash thinks either way - it defaults to thinking on - but
+/// the modern shape is what lets the effort be set.
+fn uses_minimax_thinking_payload(model: &str) -> bool {
+    let normalized = model.trim().to_ascii_lowercase();
+    if normalized.starts_with("minimax-m4") || normalized.starts_with("deepseek-flash") {
+        return true;
+    }
+    normalized == "minimax-m3.1-flash" || normalized == "minimax-m3.1-flash-preview"
+}
 
 /// The reasoning effort the native MiniMax path uses when the operator
 /// has not chosen one.
@@ -2210,12 +2430,16 @@ pub fn normalize_minimax_reasoning_effort(value: &str) -> Option<&'static str> {
 /// default: the operator's number is the operator's number.
 const MINIMAX_M31_FLASH_MAX_COMPLETION_TOKENS: u32 = 32_768;
 
-/// The completion ceiling for one MiniMax-M3.1-Flash request.
-fn minimax_flash_max_completion_tokens(opts: &ChatRequestOptions) -> u32 {
+/// The completion ceiling for one MiniMax request.
+///
+/// The ceiling is the model's own: M4 refuses more than 262 144 output
+/// tokens, so clamping to the shared 524 288 would send a request the
+/// provider answers with HTTP 400.
+fn minimax_flash_max_completion_tokens(model: &str, opts: &ChatRequestOptions) -> u32 {
     opts.minimax_max_completion_tokens
         .or(opts.max_tokens)
         .unwrap_or(MINIMAX_M31_FLASH_MAX_COMPLETION_TOKENS)
-        .clamp(1, MINIMAX_M3_MAX_COMPLETION_TOKENS)
+        .clamp(1, minimax_output_ceiling(model))
 }
 
 /// The reasoning effort one MiniMax request runs with.
@@ -2302,11 +2526,18 @@ fn openai_compatible_request_body(
         "tools": build_tools_json(tools),
     });
 
-    if kind == ProviderKind::Minimax && is_minimax_m31_flash(model) {
-        payload["max_completion_tokens"] = json!(minimax_flash_max_completion_tokens(opts));
+    if kind == ProviderKind::Minimax && uses_minimax_thinking_payload(model) {
+        payload["max_completion_tokens"] = json!(minimax_flash_max_completion_tokens(model, opts));
         payload["reasoning_effort"] = json!(minimax_reasoning_effort(opts));
-        payload["reasoning_split"] = Value::Bool(true);
         payload["thinking"] = json!({ "type": "adaptive" });
+        // `reasoning_split` belongs to the M3.1-Flash request contract.
+        // M4 accepts it and answers the same either way (measured
+        // 2026-12-21: the response shape and the reasoning content are
+        // identical with and without it), so it stays with the model that
+        // documents it.
+        if is_minimax_m31_flash(model) {
+            payload["reasoning_split"] = Value::Bool(true);
+        }
         if stream {
             payload["stream_options"] = json!({ "include_usage": true });
         }
@@ -2642,6 +2873,7 @@ fn parse_generate_provider_response(
         tool_calls: Vec::new(),
         token_usage: parse_generate_provider_usage(&body),
         effective_context_window: None,
+        termination: CompletionTermination::Complete,
     }
 }
 
@@ -2761,6 +2993,54 @@ fn post_response_with_provider(
 /// Only these provider finish reasons describe an incomplete answer.
 fn incomplete_finish_reason(reason: &str) -> bool {
     matches!(reason, "length" | "content_filter")
+}
+
+/// Provider finish reasons that positively say the answer ended normally.
+///
+/// An allowlist on purpose: a reason this client does not recognise cannot
+/// prove the answer is finished. `length` and `content_filter` are
+/// truncations; anything else unknown (e.g. DeepSeek
+/// `insufficient_system_resource`) leaves the answer unproven and the stream
+/// is treated as unterminated, never as a completed turn.
+fn normal_finish_reason(reason: &str) -> bool {
+    matches!(reason, "stop" | "tool_calls" | "function_call")
+}
+
+/// Classify an OpenAI-compatible `finish_reason` into the completion contract.
+fn classify_openai_finish_reason(reason: &str) -> Result<CompletionTermination, OperatorError> {
+    if incomplete_finish_reason(reason) {
+        Ok(CompletionTermination::Truncated {
+            reason: reason.to_string(),
+        })
+    } else if normal_finish_reason(reason) {
+        Ok(CompletionTermination::Complete)
+    } else {
+        Err(OperatorError::Message(format!(
+            "provider ended the answer with an unrecognized finish_reason: {reason}"
+        )))
+    }
+}
+
+/// Classify an Anthropic `stop_reason`. `pause_turn` means the model paused
+/// and the caller must continue, so it is not a completed answer;
+/// `max_tokens` and `model_context_window_exceeded` are truncations; anything
+/// else is unrecognized and therefore not proof of completion.
+fn classify_anthropic_stop_reason(reason: &str) -> Result<CompletionTermination, OperatorError> {
+    match reason {
+        "end_turn" | "tool_use" | "stop_sequence" | "refusal" => {
+            Ok(CompletionTermination::Complete)
+        }
+        "max_tokens" | "model_context_window_exceeded" => Ok(CompletionTermination::Truncated {
+            reason: reason.to_string(),
+        }),
+        "pause_turn" => Err(OperatorError::Message(
+            "provider paused the answer (stop_reason: pause_turn); the answer is not complete"
+                .to_string(),
+        )),
+        other => Err(OperatorError::Message(format!(
+            "provider ended the answer with an unrecognized stop_reason: {other}"
+        ))),
+    }
 }
 
 /// Connect timeout for a streaming request.
@@ -4292,6 +4572,52 @@ mod tests {
     }
 
     #[test]
+    fn ollama_stream_requires_an_untruncated_terminal_response() {
+        for (terminal_line, expected_error) in [
+            (r#"{"done":true,"done_reason":"stop"}"#, None),
+            ("", Some("ended without a terminal response")),
+            (
+                r#"{"done":true,"done_reason":"length"}"#,
+                Some("reached the output limit"),
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let base_url = format!("http://{}", listener.local_addr().unwrap());
+            let body = format!(
+                "{}\n{terminal_line}\n",
+                r#"{"message":{"content":"partial or complete"},"done":false}"#
+            );
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0_u8; 4096];
+                let _ = stream.read(&mut request).unwrap();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            });
+            let config = config_from(&[("OLLAMA_URL", &base_url)]);
+            let provider = resolve_provider(&config, Some("ollama")).unwrap();
+            let result = provider.chat_stream_with_cancel(
+                &[ChatMessage::User {
+                    content: "Check termination".to_string(),
+                }],
+                &ChatRequestOptions::default(),
+                &[],
+                None,
+                |_| {},
+            );
+            server.join().unwrap();
+            match expected_error {
+                Some(expected) => assert!(result.unwrap_err().to_string().contains(expected)),
+                None => assert_eq!(result.unwrap().content, "partial or complete"),
+            }
+        }
+    }
+
+    #[test]
     fn shared_llm_stream_returns_cancelled_without_waiting_for_full_response() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind test listener");
         let address = listener.local_addr().expect("listener addr");
@@ -4744,11 +5070,12 @@ mod tests {
 
     #[test]
     fn minimax_flash_respects_explicit_output_limits() {
+        let model = "minimax-m3.1-flash";
         let opts = ChatRequestOptions { max_tokens: Some(4096), ..ChatRequestOptions::default() };
-        assert_eq!(minimax_flash_max_completion_tokens(&opts), 4096);
+        assert_eq!(minimax_flash_max_completion_tokens(model, &opts), 4096);
         let opts = ChatRequestOptions { max_tokens: Some(4096), minimax_max_completion_tokens: Some(8192), ..ChatRequestOptions::default() };
-        assert_eq!(minimax_flash_max_completion_tokens(&opts), 8192);
-        assert_eq!(minimax_flash_max_completion_tokens(&ChatRequestOptions::default()), 32768);
+        assert_eq!(minimax_flash_max_completion_tokens(model, &opts), 8192);
+        assert_eq!(minimax_flash_max_completion_tokens(model, &ChatRequestOptions::default()), 32768);
     }
 
     #[test]
@@ -4757,5 +5084,166 @@ mod tests {
         assert!(!incomplete_finish_reason("stop"));
         assert!(incomplete_finish_reason("length"));
         assert!(incomplete_finish_reason("content_filter"));
+    }
+
+    #[test]
+    fn finish_reasons_are_classified_fail_closed() {
+        for reason in ["stop", "tool_calls", "function_call"] {
+            assert_eq!(
+                classify_openai_finish_reason(reason).unwrap(),
+                CompletionTermination::Complete,
+                "{reason} must be a normal terminal signal"
+            );
+        }
+        for reason in ["length", "content_filter"] {
+            let termination = classify_openai_finish_reason(reason).unwrap();
+            assert_eq!(
+                termination,
+                CompletionTermination::Truncated {
+                    reason: reason.to_string()
+                }
+            );
+            assert_eq!(termination.incomplete_reason(), Some(reason));
+        }
+        // A reason this client does not recognise cannot prove the answer is
+        // finished: DeepSeek documents `insufficient_system_resource` and
+        // `aborted`, and neither may be persisted as a completed turn.
+        for reason in ["insufficient_system_resource", "aborted", "unknown_reason"] {
+            let error = classify_openai_finish_reason(reason)
+                .expect_err("unrecognised finish_reason must fail closed");
+            assert!(error.to_string().contains(reason), "error must name the reason: {error}");
+        }
+    }
+
+    #[test]
+    fn anthropic_stop_reasons_are_classified_fail_closed() {
+        for reason in ["end_turn", "tool_use", "stop_sequence", "refusal"] {
+            assert_eq!(
+                classify_anthropic_stop_reason(reason).unwrap(),
+                CompletionTermination::Complete,
+                "{reason} must be a normal terminal signal"
+            );
+        }
+        for reason in ["max_tokens", "model_context_window_exceeded"] {
+            assert_eq!(
+                classify_anthropic_stop_reason(reason).unwrap(),
+                CompletionTermination::Truncated {
+                    reason: reason.to_string()
+                }
+            );
+        }
+        for reason in ["pause_turn", "unknown_reason"] {
+            assert!(
+                classify_anthropic_stop_reason(reason).is_err(),
+                "{reason} must not be persisted as a completed answer"
+            );
+        }
+    }
+
+    #[test]
+    fn openai_compatible_stream_requires_a_recognized_terminal_signal() {
+        // (name, stream body, expected outcome)
+        for (name, body, expected) in [
+            (
+                "stop_with_done",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"partial or complete\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                "complete",
+            ),
+            (
+                "clean_eof_no_terminal",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"partial or complete\"},\"finish_reason\":null}]}\n\n",
+                "error",
+            ),
+            (
+                "done_without_finish_reason",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"partial or complete\"},\"finish_reason\":null}]}\n\ndata: [DONE]\n\n",
+                "error",
+            ),
+            (
+                "length_with_done",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"partial or complete\"},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n",
+                "truncated:length",
+            ),
+            (
+                "content_filter_with_done",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"partial or complete\"},\"finish_reason\":\"content_filter\"}]}\n\ndata: [DONE]\n\n",
+                "truncated:content_filter",
+            ),
+            (
+                "stop_without_done",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"partial or complete\"},\"finish_reason\":\"stop\"}]}\n\n",
+                "complete",
+            ),
+            (
+                "unrecognized_finish_reason",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"partial or complete\"},\"finish_reason\":\"insufficient_system_resource\"}]}\n\ndata: [DONE]\n\n",
+                "error",
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let base_url = format!("http://{}", listener.local_addr().unwrap());
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0_u8; 4096];
+                let _ = stream.read(&mut request).unwrap();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len(),
+                )
+                .unwrap();
+            });
+            let config = config_from(&[
+                ("DEEPSEEK_API_BASE", &base_url),
+                ("DEEPSEEK_API_KEY", "synthetic-key"),
+            ]);
+            let provider = resolve_provider(&config, Some("deepseek")).unwrap();
+            let events = Mutex::new(Vec::new());
+            let result = provider.chat_stream_with_cancel(
+                &[ChatMessage::User {
+                    content: "Check termination".to_string(),
+                }],
+                &ChatRequestOptions::default(),
+                &[],
+                None,
+                |event| events.lock().unwrap().push(event),
+            );
+            server.join().unwrap();
+            match expected {
+                "complete" => {
+                    let completion = result.unwrap_or_else(|error| panic!("{name}: {error}"));
+                    assert_eq!(completion.termination, CompletionTermination::Complete, "{name}");
+                    assert_eq!(completion.content, "partial or complete");
+                    assert!(
+                        !events.lock().unwrap().iter().any(|event| matches!(event, ChatStreamEvent::Truncated { .. })),
+                        "{name} must not report truncation"
+                    );
+                }
+                "error" => {
+                    assert!(
+                        result.is_err(),
+                        "{name} must not produce a completion that looks finished"
+                    );
+                }
+                other => {
+                    let reason = other.strip_prefix("truncated:").unwrap();
+                    let completion = result.unwrap_or_else(|error| panic!("{name}: {error}"));
+                    assert_eq!(
+                        completion.termination,
+                        CompletionTermination::Truncated {
+                            reason: reason.to_string()
+                        },
+                        "{name}"
+                    );
+                    assert!(
+                        events.lock().unwrap().iter().any(|event| matches!(
+                            event,
+                            ChatStreamEvent::Truncated { reason: seen } if seen == reason
+                        )),
+                        "{name} must tell the surface the answer is partial"
+                    );
+                }
+            }
+        }
     }
 }

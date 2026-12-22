@@ -352,6 +352,24 @@ pub(crate) fn tool_tier(name: &str) -> u8 {
     }
 }
 
+/// Recovery classification is independent of authorization tiers. Only tools
+/// whose native implementation is restricted to reads belong here; unknown
+/// tools and general shell execution fail closed. In particular, `memphis_git`
+/// validates both its verb and arguments before invoking Git.
+///
+/// Used to decide whether a tool error after dispatch leaves the outcome
+/// `unknown` (side-effecting) or is an ordinary failure (read-only). It no
+/// longer gates tools behind operator acknowledgement.
+pub(crate) fn is_recovery_read(name: &str) -> bool {
+    matches!(name,
+        "memphis_recall" | "memphis_search" | "memphis_health" |
+        "memphis_soul_read" | "memphis_case_query" | "memphis_vault_list" |
+        "memphis_chain_query" | "memphis_chain_verify" | "memphis_code_read" |
+        "memphis_grep" | "memphis_glob" | "memphis_git" |
+        "memphis_web_fetch" | "memphis_brave_search"
+    )
+}
+
 /// Returns the operator's max allowed tool tier, read from
 /// `MEMPHIS_OPERATOR_MAX_TOOL_TIER` (default: 2).
 pub(crate) fn max_tool_tier_from_env() -> u8 {
