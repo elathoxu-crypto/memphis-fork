@@ -1098,6 +1098,35 @@ const PLAINTEXT_KEY_MAP: Record<string, string> = {
   glm: 'GLM_API_KEY',
 };
 
+export interface ProviderCredentialReference {
+  provider: string;
+  vaultRefEnv: string;
+  defaultVaultKey: string;
+  vaultKey: string | null;
+  plaintextEnv: string;
+}
+
+/**
+ * Configuration-level reference metadata for a credential-bearing provider.
+ * Never returns or decrypts the credential value.
+ */
+export function getProviderCredentialReference(
+  provider: string,
+  rawEnv: NodeJS.ProcessEnv = process.env,
+): ProviderCredentialReference | undefined {
+  const mapping = VAULT_KEY_MAP[provider];
+  const plaintextEnv = PLAINTEXT_KEY_MAP[provider];
+  if (!mapping || !plaintextEnv) return undefined;
+  const vaultKey = rawEnv[mapping.vaultRef]?.trim() || null;
+  return {
+    provider,
+    vaultRefEnv: mapping.vaultRef,
+    defaultVaultKey: mapping.vaultKey,
+    vaultKey,
+    plaintextEnv,
+  };
+}
+
 /**
  * Resolves provider API key with vault-first priority.
  *
