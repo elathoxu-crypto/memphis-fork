@@ -162,13 +162,13 @@ release observation window.
 
 **Entry:** S1 and S2. **Goal:** answer “is the credential usable?” and “did this provider respond?” without exposing credential fragments.
 
-- [ ] S3.1 Implement `credential.inspect`, local `credential.probe`, and network `provider.probe` with fixed operation DTOs from ARCHITECTURE.
-- [ ] S3.2 Reuse the existing MiniMax client. Add equivalent contract adapters for configured providers; do not create placeholder credentials for optional providers.
-- [ ] S3.3 Split configuration readiness, local decryption, remote authentication and generation results. Include freshness/cache semantics and actual measured duration.
-- [ ] S3.4 Add destination and redirect policy, cancellation, short bounded probe requests and provider-specific error mapping.
-- [ ] S3.5 Record allowed/start/finish/cancel/deny audit events through the shared recorder. Handle async callbacks and exceptions without secret-bearing errors.
-- [ ] S3.6 Add scoped quotas for remote probes where needed; persist counters when restart would defeat the policy. Document what the quota protects.
-- [ ] S3.7 Expose the same safe diagnostic through TUI, CLI and authorized MCP/HTTP surfaces. Describe only genuinely supported operations to the model.
+- [x] S3.1 Implement `credential.inspect`, local `credential.probe`, and network `provider.probe` with fixed operation DTOs from ARCHITECTURE.
+- [x] S3.2 Reuse the existing MiniMax client. Add equivalent contract adapters for configured providers; do not create placeholder credentials for optional providers.
+- [x] S3.3 Split configuration readiness, local decryption, remote authentication and generation results. Include freshness/cache semantics and actual measured duration. (verification levels; TTL/freshUntil/stale helper; no probe cache by default.)
+- [x] S3.4 Add destination and redirect policy, cancellation, short bounded probe requests and provider-specific error mapping.
+- [x] S3.5 Record allowed/start/finish/cancel/deny audit events through the shared recorder. Handle async callbacks and exceptions without secret-bearing errors.
+- [x] S3.6 Add scoped quotas for remote probes where needed; persist counters when restart would defeat the policy. Document what the quota protects. (10/provider/15m SQLite quota; protects paid spend/rate limits, not secrecy.)
+- [x] S3.7 Expose the same safe diagnostic through TUI, CLI and authorized MCP/HTTP surfaces. Describe only genuinely supported operations to the model.
 
 **Acceptance:** V03–V07. Wrong key, wrong model, 401, 403, 429, network failure, timeout and cancellation are distinct outcomes. Local probe never claims network success. A real request using a configured provider needs no fresh generic “A or B” approval when already covered by the task. Errors and tool transcripts contain no secret-derived prefix, suffix, length or plaintext hash.
 

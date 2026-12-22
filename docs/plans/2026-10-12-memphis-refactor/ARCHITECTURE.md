@@ -140,6 +140,29 @@ Use one event schema across native and TS operations: operation, subject, surfac
 
 A proposed initial remote-probe quota of ten requests per credential/principal per fifteen minutes is a tuning default, not an exfiltration defense. Authenticate before revealing key-specific state; account for multiple processes and restart if persistence is required. Separate remote cost control from cheap local inspection, expose a safe `retryAfterMs`, and avoid allowing one client to exhaust every other client's quota.
 
+### Diagnostic implementation notes (S3, 2026-12-22)
+
+Three fixed operations are implemented in `src/providers/diagnostic-contract.ts`
+and `src/providers/diagnostics.ts`: `credential.inspect` (configuration/vault
+metadata, no decrypt, no network), `credential.probe` (local vault/plaintext
+authentication, no network) and `provider.probe` (bounded generation probe).
+Results carry `verification.level` (`configuration`, `local-decryption` or
+`generation`), `status`, `checkedAt`, measured `durationMs`, `cached`,
+`stale` and `freshUntil` (5-minute freshness TTL; stored evidence can be
+marked stale with `markCachedProbeEvidence`). Remote probes are restricted to
+configured HTTPS destinations with no userinfo/query/fragment, reject
+redirects, default to a 15-second deadline and map provider HTTP/network/
+timeout/cancel/invalid-response outcomes to fixed codes. Audit actions are
+`credential.inspect`, `credential.probe`, `provider.probe.allowed`,
+`.started`, `.finished`, `.cancelled` and `.denied`; details contain fixed
+fields only.
+
+Remote probe quota is ten attempts per provider per fifteen minutes,
+persisted in `<data>/state/provider-probe-quota.sqlite` (0600) across process
+restarts. It protects paid provider spend and upstream rate limits. It is not
+a secrecy guarantee; the credential boundary, fixed DTOs, destination policy
+and response validation own non-disclosure.
+
 ## Authorization and manifest
 
 The decision is the intersection of authenticated principal, surface policy, tool capability, action effects, resource scope and a valid grant. A tool tier is one input. The current process-local login cache cannot be promoted into a universal session mechanism.

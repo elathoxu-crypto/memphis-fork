@@ -1,5 +1,74 @@
 # S1–S9 execution record
 
+## S3 — credential and provider diagnostics — 2026-12-22
+
+Author: mavis (MiniMax Code session mvs_30d2d79960584f4692c6a2da6814659e);
+self-review, no independent PR review.
+
+S3.1–S3.4: `src/providers/diagnostic-contract.ts` defines three fixed
+operation DTOs (`credential.inspect`, `credential.probe`, `provider.probe`)
+with schemaVersion/operation/requestId, provider, credentialSource,
+credentialState, fixed outcome enum, and a `verification` object carrying
+actual `level` (`configuration`/`local-decryption`/`remote-authentication`/
+`generation`), `status`, checkedAt, measured durationMs, freshness
+(`cached`, `stale`, `freshUntil`; 5-minute TTL and `markCachedProbeEvidence`
+helper). `src/providers/diagnostics.ts` implements:
+- inspect: configuration/vault metadata presence with no decrypt and no
+  provider request (`listVaultEntryMetadata` only);
+- local probe: vault/plaintext credential authentication via bounded-use,
+  never a network call and never claiming remote success;
+- remote probe: destination allowlist from configured base URLs only
+  (HTTPS, no userinfo/query/fragment, redirects rejected), 15 s default
+  bounded deadline (clamped 100 ms–30 s), user cancellation, response size
+  and shape validation, mapping of 400/401/403/404/408/422/429/5xx and
+  network/timeout/cancel/invalid-response/timeout-redirect classifications.
+The MiniMax client is reused for `minimax`; equivalent fixed probe adapters
+were added for configured `deepseek`, `glm` and `anthropic` providers. Missing
+providers return not-configured; no placeholder credential is invented.
+
+S3.5–S3.6: audit events are fixed projections with no raw exceptions,
+headers, bodies or credential fragments: `credential.inspect`,
+`credential.probe`, `provider.probe.allowed`, `.started`, `.finished`,
+`.cancelled`, `.denied`. Remote quota is persisted in
+`<data>/state/provider-probe-quota.sqlite` (0600, SQLite transaction):
+10 remote probes per provider per 15 minutes across process restarts; it
+protects paid provider spend and upstream rate limits, not secrecy
+(declared in ARCHITECTURE). `inspectCredential`/`probeCredential`/
+`probeProvider` and freshness helpers are exported for all surfaces.
+
+S3.7: surfaces share the same DTOs:
+- CLI: `providers inspect`, `providers credential-check`,
+  `providers probe` (`src/infra/cli/handlers/system.handler.ts`);
+- HTTP: authenticated `GET /v1/providers/inspect`, `POST
+  /v1/providers/credential-probe`, `POST /v1/providers/probe`; the last two
+  are also in the sensitive rate-limit set;
+- MCP: `memphis_credential_inspect` (tier 0), `memphis_credential_probe`
+  (tier 1), `memphis_provider_probe` (tier 2), registry-derived schemas,
+  manifest v1 regenerated (67 tools) and exposed in the in-process executor;
+- native TUI: `/providers inspect|credential-check|probe <provider>` maps to
+  the `providers.diagnostic` host capability and renders the fixed DTO.
+
+Tests: new/updated `provider-diagnostics.test.ts` (23), `provider-diagnostics-vault.test.ts`
+(5), `provider-diagnostic-routes.test.ts` (4), `tui-host-provider-diagnostic.test.ts`
+(3), `cli.providers-diagnostics.test.ts` (2), plus provider-vault/H3 and
+manifest/schema/surface audits: 10 files / 78 tests passed; scoped eslint
+clean; `tsc --noEmit` clean; tool manifest generator up to date. Rust
+`cargo test -p memphis-tui`: 196 passed (including providers diagnostic
+command mapping); earlier `cargo test -p memphis-operator` 334 lib + 7
+integration passed for the S2-C policy changes.
+
+Deploy: service stopped, full backup, `npm run build` exit 0; dist diff 12 JS
+artifacts (new `provider-diagnostics.js` route and `diagnostic-contract.js`);
+new TUI `0d193471…` passed the native stream completion probe; `index.node`
+unchanged `a553a21a…`. Restart: MainPID 435131, active, NRestarts=0; health
+healthy, chain integrity ready 559/0; doctor 49 pass / 11 warn / 0 fail; TUI
+check-only ok; recovery empty; seven protected files byte-identical. Live CLI
+smoke returned no secret values: `credential.inspect` configured/configuration
+passed and `credential.probe` usable/local-decryption passed (no paid remote
+probe was run). Backup/rollback:
+`/home/memphis/.memphis-backup-s3-diagnostics-dxudOS`.
+
+
 ## S2-C — grants, native policy parity, vault-use separation and V05 tests — 2026-12-22
 
 Author: mavis (MiniMax Code session mvs_30d2d79960584f4692c6a2da6814659e);
