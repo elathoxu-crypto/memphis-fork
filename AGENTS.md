@@ -50,6 +50,10 @@ state before reporting current status. Preserve the mixed Git index/worktree.
 - **Confidence level:** high. Treats agents as peers, not assistants.
   Asks "przeczytaj najpierw" / "zrób jak uważasz" — expects the agent
   to read code first and own the decision, not ask for step-by-step approval.
+- **Sudo:** never ask him to paste a privileged command. Open a terminal
+  window for the password with
+  `omarchy-launch-floating-terminal-with-presentation "<command>"` and wait
+  for it to finish (operator rule, 2026-12-22).
 - **Commits:** signs as `Wodzu (Marcin Kukla)`. Co-authored-by used when
   multiple agents contributed (see commit `398fc6b` for precedent).
 
