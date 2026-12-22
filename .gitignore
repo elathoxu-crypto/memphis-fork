@@ -235,7 +235,7 @@ wp-json*.json
 # operator work artifacts: private video renders + evidence pack
 # (work/lumix-import = 90MB mp4 for client promos, work/minimax-evidence-pack
 #  = conversation dumps. Local only, never public repo.)
-work/
+/work/
 
 # client briefs + personal work: never in repo (scrubbed 2026-09-29)
 # Client deliverables: promo videos and posters produced for named

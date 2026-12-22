@@ -128,38 +128,61 @@ export class TaskQueueWal {
 
   public enqueue(task: unknown): WalRecord {
     const payload = JSON.stringify(task);
-    const encoded = encodeRecord(payload);
-
-    return this.withLock(() => {
-      this.rotateIfNeeded(encoded.length);
-      const fd = openSync(this.walPath, 'a', 0o600);
-      try {
-        const offset = fstatSync(fd).size;
-        writeSync(fd, encoded, 0, encoded.length, offset);
-        if (this.mode === 'financial') {
-          fdatasyncSync(fd);
-        }
-        return {
-          payload,
-          offset,
-          length: encoded.length,
-        };
-      } finally {
-        closeSync(fd);
-      }
-    });
+    return this.withLock(() => this.appendLocked(payload));
   }
 
   public recoverAndRead(): WalRecord[] {
+    return this.withLock(() => this.readRecordsLocked());
+  }
+
+  /**
+   * Run one atomic read → decide → append step under the WAL file lock.
+   *
+   * `fn` receives the records recovered from the WAL (a torn tail is
+   * truncated first) and returns the appends to persist together with its
+   * result. The read, the decision and the appends share one critical
+   * section, so a capacity check or claim derived from `records` cannot
+   * interleave with another process's append.
+   */
+  public transact<T>(fn: (records: WalRecord[]) => { result: T; appends?: unknown[] }): T {
     return this.withLock(() => {
-      this.ensureActiveWal();
-      const data = readFileSync(this.walPath);
-      const parsed = parseRecords(data);
-      if (parsed.validBytes < data.length) {
-        truncateSync(this.walPath, parsed.validBytes);
+      const records = this.readRecordsLocked();
+      const { result, appends } = fn(records);
+      for (const item of appends ?? []) {
+        this.appendLocked(JSON.stringify(item));
       }
-      return parsed.records;
+      return result;
     });
+  }
+
+  private readRecordsLocked(): WalRecord[] {
+    this.ensureActiveWal();
+    const data = readFileSync(this.walPath);
+    const parsed = parseRecords(data);
+    if (parsed.validBytes < data.length) {
+      truncateSync(this.walPath, parsed.validBytes);
+    }
+    return parsed.records;
+  }
+
+  private appendLocked(payload: string): WalRecord {
+    const encoded = encodeRecord(payload);
+    this.rotateIfNeeded(encoded.length);
+    const fd = openSync(this.walPath, 'a', 0o600);
+    try {
+      const offset = fstatSync(fd).size;
+      writeSync(fd, encoded, 0, encoded.length, offset);
+      if (this.mode === 'financial') {
+        fdatasyncSync(fd);
+      }
+      return {
+        payload,
+        offset,
+        length: encoded.length,
+      };
+    } finally {
+      closeSync(fd);
+    }
   }
 
   private ensureActiveWal(): void {
