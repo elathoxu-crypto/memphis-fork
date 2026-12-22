@@ -22,6 +22,11 @@ same runtime source; only test files and docs were added afterwards (new
 journal-failure test, native `vault_snapshot` test, entries in this file and
 ARCHITECTURE).
 
+Follow-up note (added by the next commit): declared revision =
+`1577714cc0967f9cee41432d1ebf342147ff3844`, tree
+`1c000d0b3509c1dca068a1dcf98c6591698d4993`. The only change in the next commit
+is this note.
+
 ## S1.7 transport error-surface scan — 2026-12-22
 
 Read-only inventory scan on the current uncommitted tree; no runtime source or
