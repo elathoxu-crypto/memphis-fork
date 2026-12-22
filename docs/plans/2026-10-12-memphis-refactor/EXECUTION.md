@@ -14,8 +14,11 @@ follow-up note appended right after it.
 An earlier working-tree tree hash computed with a temporary index
 (`89b0ff3f64e39659b2915d2032a755b21478c837`) is superseded: it was computed
 while the unanchored `work/` ignore rule still masked the new
-`src/infra/work/outcome-contract.ts`, so that tree was not self-contained.
-The rule is anchored to `/work/` in the worker commit.
+`src/infra/work/outcome-contract.ts`, and because the temporary index starts
+empty, `git add -A` also skipped files that are tracked but matched ignore
+rules (71 files, e.g. `docs/operator/*`, a `*.bak` provider fixture). That
+tree was not self-contained. The rule is anchored to `/work/` in the worker
+commit; the committed tree of the record commit is the coherent state.
 
 The S1.4/V01/V02/V04/V11/V03 fixture runs happened earlier the same day on the
 same runtime source; only test files and docs were added afterwards (new
