@@ -8,6 +8,14 @@ const thisDir = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(thisDir, '..', '..');
 
 describe('published package files contract', () => {
+  it('pins the direct ONNX runtime to the already locked shared native version', () => {
+    const pkg = JSON.parse(readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
+    const lock = JSON.parse(readFileSync(path.join(repoRoot, 'npm-shrinkwrap.json'), 'utf8'));
+    expect(pkg.dependencies['onnxruntime-node']).toBe('1.21.0');
+    expect(lock.packages[''].dependencies['onnxruntime-node']).toBe('1.21.0');
+    expect(lock.packages['node_modules/onnxruntime-node'].version).toBe('1.21.0');
+  });
+
   it('ships the tracked public first-run configuration template', () => {
     const pkg = JSON.parse(readFileSync(path.join(repoRoot, 'package.json'), 'utf8')) as {
       files?: string[];
