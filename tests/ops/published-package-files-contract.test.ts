@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -8,6 +8,14 @@ const thisDir = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(thisDir, '..', '..');
 
 describe('published package files contract', () => {
+  it('ships the tracked public first-run configuration template', () => {
+    const pkg = JSON.parse(readFileSync(path.join(repoRoot, 'package.json'), 'utf8')) as {
+      files?: string[];
+    };
+    expect(existsSync(path.join(repoRoot, '.env.example'))).toBe(true);
+    expect(pkg.files).toContain('.env.example');
+  });
+
   it('packs its Node install hooks and the files served by the public gateway', () => {
     const pkg = JSON.parse(readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
     for (const hook of ['preinstall', 'postinstall', 'prepare']) {
