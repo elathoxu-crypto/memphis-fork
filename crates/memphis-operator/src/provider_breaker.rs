@@ -10,6 +10,7 @@ use crate::{OperatorConfig, OperatorError};
 struct Breaker {
     failures: VecDeque<Instant>,
     opened_at: Option<Instant>,
+    network_opened: bool,
     half_open: bool,
     probe_in_flight: bool,
     probe_generation: u64,
@@ -68,6 +69,7 @@ impl Breaker {
         Some(PermitKind::Normal)
     }
 
+    #[cfg(test)]
     fn record(
         &mut self,
         now: Instant,
@@ -76,6 +78,18 @@ impl Breaker {
         ok: bool,
         transient: bool,
     ) {
+        self.record_classified(now, settings, permit, ok, transient, false);
+    }
+
+    fn record_classified(
+        &mut self,
+        now: Instant,
+        settings: Settings,
+        permit: PermitKind,
+        ok: bool,
+        transient: bool,
+        network_unavailable: bool,
+    ) {
         if self.half_open {
             if permit != PermitKind::Probe(self.probe_generation) {
                 return;
@@ -83,10 +97,12 @@ impl Breaker {
             self.probe_in_flight = false;
             if ok {
                 self.half_open = false;
+                self.network_opened = false;
                 self.failures.clear();
             } else if transient {
                 self.half_open = false;
                 self.opened_at = Some(now);
+                self.network_opened = network_unavailable;
             }
             return;
         }
@@ -104,6 +120,7 @@ impl Breaker {
             self.failures.push_back(now);
             if self.failures.len() >= settings.threshold {
                 self.opened_at = Some(now);
+                self.network_opened = network_unavailable;
             }
         }
     }
@@ -135,6 +152,11 @@ pub(crate) fn admit(
             kind,
             settled: false,
         }),
+        // A cooldown opened by a positively classified network loss can
+        // safely route this new, never-submitted request to local inference.
+        None if breaker.opened_at.is_some() && breaker.network_opened => {
+            Err(OperatorError::ProviderNetworkUnavailableBeforeRequest)
+        }
         None => Err(OperatorError::Message(format!(
             "provider {provider} circuit is open or probing; wait before retrying"
         ))),
@@ -147,21 +169,34 @@ impl ProviderPermit {
         result: &Result<crate::provider::ChatCompletion, OperatorError>,
     ) {
         let transient = match result {
-            Err(OperatorError::ProviderStreamTimeout) => true,
+            Err(
+                OperatorError::ProviderStreamTimeout
+                | OperatorError::ProviderNetworkUnavailableBeforeRequest
+                | OperatorError::ProviderNetworkUnavailableBeforeResult,
+            ) => true,
             Err(OperatorError::ProviderHttp { status, .. }) => {
                 *status == 429 || (500..=599).contains(status)
             }
             Err(OperatorError::ProviderTransport { transient, .. }) => *transient,
             _ => false,
         };
+        let network_unavailable = matches!(
+            result,
+            Err(OperatorError::ProviderNetworkUnavailableBeforeRequest
+                | OperatorError::ProviderNetworkUnavailableBeforeResult)
+        );
         if let Ok(mut breakers) = BREAKERS.get_or_init(|| Mutex::new(HashMap::new())).lock() {
-            breakers.entry(self.provider.clone()).or_default().record(
-                Instant::now(),
-                self.settings,
-                self.kind,
-                result.is_ok(),
-                transient,
-            );
+            breakers
+                .entry(self.provider.clone())
+                .or_default()
+                .record_classified(
+                    Instant::now(),
+                    self.settings,
+                    self.kind,
+                    result.is_ok(),
+                    transient,
+                    network_unavailable,
+                );
         }
         self.settled = true;
     }
@@ -173,13 +208,17 @@ impl Drop for ProviderPermit {
             return;
         }
         if let Ok(mut breakers) = BREAKERS.get_or_init(|| Mutex::new(HashMap::new())).lock() {
-            breakers.entry(self.provider.clone()).or_default().record(
-                Instant::now(),
-                self.settings,
-                self.kind,
-                false,
-                false,
-            );
+            breakers
+                .entry(self.provider.clone())
+                .or_default()
+                .record_classified(
+                    Instant::now(),
+                    self.settings,
+                    self.kind,
+                    false,
+                    false,
+                    false,
+                );
         }
     }
 }
@@ -187,6 +226,58 @@ impl Drop for ProviderPermit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_network_opening_cause_allows_cooldown_local_fallback() {
+        let mut breaker = Breaker::default();
+        let now = Instant::now();
+        let settings = Settings {
+            threshold: 1,
+            window: Duration::from_secs(60),
+            cooldown: Duration::from_secs(30),
+        };
+        breaker.record_classified(now, settings, PermitKind::Normal, false, true, true);
+        assert!(breaker.admit(now, settings).is_none());
+        assert!(breaker.opened_at.is_some() && breaker.network_opened);
+        let probe = breaker.admit(now + settings.cooldown, settings).unwrap();
+        assert!(breaker.opened_at.is_none());
+        assert!(breaker.admit(now + settings.cooldown, settings).is_none());
+        breaker.record_classified(now + settings.cooldown, settings, probe, false, true, false);
+        assert!(breaker.opened_at.is_some() && !breaker.network_opened);
+        let probe = breaker
+            .admit(now + settings.cooldown + settings.cooldown, settings)
+            .unwrap();
+        breaker.record_classified(
+            now + settings.cooldown + settings.cooldown,
+            settings,
+            probe,
+            true,
+            false,
+            false,
+        );
+        assert!(breaker.opened_at.is_none() && !breaker.network_opened);
+    }
+
+    #[test]
+    fn native_admit_preserves_only_network_typed_open_cooldown() {
+        let config = OperatorConfig::from_iter([("MEMPHIS_BREAKER_DEFAULT_FAILURES", "1")]);
+        let network_provider = "synthetic-network-cooldown-test";
+        let generic_provider = "synthetic-http-cooldown-test";
+        admit(&config, network_provider)
+            .unwrap()
+            .record(&Err(OperatorError::ProviderNetworkUnavailableBeforeResult));
+        assert!(matches!(
+            admit(&config, network_provider).err(),
+            Some(OperatorError::ProviderNetworkUnavailableBeforeRequest)
+        ));
+        admit(&config, generic_provider)
+            .unwrap()
+            .record(&Err(OperatorError::ProviderStreamTimeout));
+        assert!(matches!(
+            admit(&config, generic_provider).err(),
+            Some(OperatorError::Message(_))
+        ));
+    }
 
     #[test]
     fn trips_then_allows_one_probe_and_recovers() {

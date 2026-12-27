@@ -444,7 +444,7 @@ Examples:
   memphis schedule run --id task-1234567890 --runtime --json
 
 Task types:
-  git-pull-build  - Git pull, run deploy pipeline, verify health, rollback on failure
+  git-pull-build  - Disabled until transactional rollback is available (no git pull or build)
   reflection      - Run Memphis reflection engine
   builtin <job>   - Run a typed Memphis maintenance job
   shell <script>  - Run arbitrary shell command

@@ -36,6 +36,7 @@ import {
   listArchiveContents,
   restoreBackup,
 } from '../../src/infra/cli/commands/backup.js';
+import { writeBackupChain } from '../helpers/backup-chain.js';
 
 vi.mock('node:child_process', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:child_process')>();
@@ -80,7 +81,7 @@ beforeEach(() => {
   repo = join(root, 'repo');
   mkdirSync(join(state, 'chains'), { recursive: true });
   mkdirSync(join(repo, 'data'), { recursive: true });
-  writeFileSync(join(state, 'chains/journal-000001.json'), '{"fixture":"chain-data"}');
+  writeBackupChain(state);
   vi.stubEnv('MEMPHIS_ENV_FILE', join(root, 'absent.env'));
   vi.mocked(execFileSync).mockImplementation(actualChildProcess.execFileSync);
 });
@@ -340,14 +341,15 @@ describe('consistent database snapshots through every archive writer', () => {
         db.prepare('INSERT INTO messages VALUES (?)').run('after backup');
         expect(db.pragma('journal_mode', { simple: true })).toBe('wal');
 
-        const restoredRoot = join(root, 'restored');
-        await restoreBackup({
+        const recoveryContainer = join(root, 'restored');
+        const recovery = await restoreBackup({
           file: archive,
-          memphisRoot: restoredRoot,
+          into: recoveryContainer,
           backupRoot: join(state, 'backups'),
           confirm: true,
           showProgress: false,
         });
+        const restoredRoot = recovery.restoredPath;
         const restored = new Database(join(restoredRoot, archivePath), { readonly: true });
         expect(statSync(join(restoredRoot, archivePath)).mode & 0o777).toBe(0o600);
         try {
@@ -358,8 +360,8 @@ describe('consistent database snapshots through every archive writer', () => {
         } finally {
           restored.close();
         }
-        expect(readFileSync(join(restoredRoot, 'chains/journal-000001.json'), 'utf8')).toBe(
-          '{"fixture":"chain-data"}',
+        expect(readFileSync(join(restoredRoot, 'chains/journal/000001.json'), 'utf8')).toBe(
+          readFileSync(join(state, 'chains/journal/000001.json'), 'utf8'),
         );
         expect(existsSync(join(restoredRoot, `${archivePath}-wal`))).toBe(false);
         expect(existsSync(join(restoredRoot, `${archivePath}-shm`))).toBe(false);
@@ -517,7 +519,7 @@ describe('consistent database snapshots through every archive writer', () => {
       return actualChildProcess.execFileSync(file, argv);
     });
     await expect(createBackup({ memphisRoot: state, showProgress: false })).rejects.toThrow(
-      'fixture tar read error',
+      'Archive capture failed',
     );
     expect(
       readdirSync(join(state, 'backups')).filter(
@@ -527,7 +529,7 @@ describe('consistent database snapshots through every archive writer', () => {
   });
 
   it.each([true, false])(
-    'tar exit 1 requires a file-change diagnostic (%s)',
+    'tar exit 1 refuses publication with or without a file-change diagnostic (%s)',
     async (diagnostic) => {
       vi.mocked(execFileSync).mockImplementation((file, args, options) => {
         const argv = args as string[];
@@ -544,15 +546,10 @@ describe('consistent database snapshots through every archive writer', () => {
         return result;
       });
       const creation = createBackup({ memphisRoot: state, showProgress: false });
-      if (diagnostic) {
-        const created = await creation;
-        expect(existsSync(`${created.backupPath}.sha256`)).toBe(true);
-      } else {
-        await expect(creation).rejects.toThrow('fixture tar exit 1');
-        expect(
-          readdirSync(join(state, 'backups')).filter((file) => file.endsWith('.tar.gz')),
-        ).toEqual([]);
-      }
+      await expect(creation).rejects.toThrow('Archive capture failed');
+      expect(
+        readdirSync(join(state, 'backups')).filter((file) => file.endsWith('.tar.gz')),
+      ).toEqual([]);
     },
   );
 });

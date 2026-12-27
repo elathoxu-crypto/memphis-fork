@@ -3,19 +3,40 @@
 
 import { execFileSync } from 'node:child_process';
 import {
+  closeSync,
+  constants,
   existsSync,
+  fstatSync,
+  fsyncSync,
+  lstatSync,
+  mkdtempSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
+  readSync,
+  rmSync,
   statSync,
   unlinkSync,
   writeFileSync,
   chmodSync,
   renameSync,
 } from 'node:fs';
-import { homedir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+import { Buffer } from 'node:buffer';
+import { createHash } from 'node:crypto';
+import { inspectRecoveryArchive, sourceManifest } from './recovery-archive.mjs';
+import { withNetworkEgressDisabled } from './recovery-network.mjs';
+import {
+  backupClass,
+  planBackupRetention,
+  PUBLICATION_PENDING_SUFFIX,
+} from './recovery-retention.mjs';
+import { authenticateVerificationRecord, usableRecoveryPepper } from './recovery-auth.mjs';
+import { acquireRecoveryLock } from './recovery-lock.mjs';
 
 import {
   cleanupDatabaseSnapshots,
@@ -24,6 +45,12 @@ import {
   tarWarningFlags,
   verifyDatabaseSnapshotEntries,
 } from './backup-db-snapshot.mjs';
+import {
+  RECOVERY_MANIFEST_FILENAME,
+  captureRecoveryWatermark,
+  compareRecoveryWatermarks,
+  isCredentialArchivePath,
+} from './recovery-format.mjs';
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 
@@ -43,10 +70,7 @@ function hasFlag(name) {
 // vault-state.json and site-secrets/*.htpasswd. Two writers, two lists, no
 // drift alarm — that asymmetry is what this import removes.
 function loadExcludePolicy() {
-  const candidates = [
-    join(SCRIPT_DIR, 'backup-exclude-policy.json'),
-    join(process.cwd(), 'scripts', 'backup-exclude-policy.json'),
-  ];
+  const candidates = [join(SCRIPT_DIR, 'backup-exclude-policy.json')];
   for (const candidate of candidates) {
     try {
       const raw = readFileSync(candidate, 'utf8');
@@ -94,6 +118,10 @@ const DATABASE_PATH = getArg('database-path', undefined);
 
 const tag = getArg('tag', 'scheduled');
 const keep = Number(getArg('keep', '7'));
+if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(tag) || !Number.isSafeInteger(keep) || keep < 1) {
+  console.error('Invalid backup tag or retention count');
+  process.exit(2);
+}
 const excludePatterns = loadExcludePolicy();
 
 // A partially-written archive must never be visible under its final name.
@@ -120,34 +148,119 @@ function ensureDir(p) {
 }
 
 function sha256(file) {
-  const out = execFileSync('sha256sum', [file], { encoding: 'utf8' });
-  return out.split(' ')[0].trim();
+  const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.size < 0 || stat.size > 1024 ** 3) {
+      throw new Error('Invalid archive file or size');
+    }
+    const hash = createHash('sha256');
+    const chunk = Buffer.allocUnsafe(1024 * 1024);
+    let total = 0;
+    for (;;) {
+      const count = readSync(fd, chunk, 0, chunk.length, null);
+      if (count === 0) break;
+      total += count;
+      if (total > stat.size) throw new Error('Archive changed while reading');
+      hash.update(chunk.subarray(0, count));
+    }
+    if (total !== stat.size) throw new Error('Archive changed while reading');
+    return hash.digest('hex');
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function syncDirectory(path) {
+  const fd = openSync(path, 'r');
+  try {
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function runnerArchiveEntries() {
+  const entries = [];
+  for (const file of readdirSync(BACKUPS_DIR)) {
+    if (backupClass(file) !== tag) continue;
+    const path = join(BACKUPS_DIR, file);
+    const stat = lstatSync(path, { throwIfNoEntry: false });
+    if (stat?.isFile()) entries.push({ file, path, mtimeMs: stat.mtimeMs });
+  }
+  return entries.sort((a, b) => a.mtimeMs - b.mtimeMs || a.file.localeCompare(b.file));
 }
 
 function cleanupOldBackups(keepN) {
-  if (!Number.isFinite(keepN) || keepN < 1) return [];
+  const cleanupErrors = [];
+  if (!Number.isFinite(keepN) || keepN < 1) return { files: [], cleanupErrors };
   // Every archive of this tag counts towards `keep`, whether or not it has a
   // sidecar. Filtering on the sidecar first looked safer — an archive with no
   // digest is not one to delete — but it made retention blind in the other
   // direction: archives written before sidecars existed (three here) were
   // never counted and never removed, so the directory grew without bound and
   // `keep=7` did not mean seven archives.
-  const entries = readdirSync(BACKUPS_DIR)
-    .filter((f) => f.startsWith(`${tag}-`) && f.endsWith('.tar.gz') && !f.includes(PARTIAL_SUFFIX))
-    .sort();
-  const toDelete = entries.slice(0, Math.max(0, entries.length - keepN));
-  for (const f of toDelete) {
+  const pepper = process.env.MEMPHIS_VAULT_PEPPER;
+  const selectionOptions = usableRecoveryPepper(pepper) ? { pepper } : {};
+  let entries, plan;
+  try {
+    entries = runnerArchiveEntries();
+    plan = planBackupRetention(entries, selectionOptions);
+  } catch {
+    // The archive has already been published. A failure to enumerate old
+    // archives must not fall through to the pre-publication failure report.
+    return { files: [], cleanupErrors: [{ stage: 'planning' }] };
+  }
+  const { protectedFiles, canRemove, canRemoveSidecar } = plan;
+  const planned = entries
+    .slice(0, Math.max(0, entries.length - keepN))
+    .map((entry) => entry.file)
+    .filter((f) => !protectedFiles.has(f));
+  const files = [];
+  for (const f of planned) {
+    if (!canRemove(f)) continue;
     try {
       unlinkSync(join(BACKUPS_DIR, f));
-      // The sidecar is what makes the archive verifiable; leaving it behind
-      // would accumulate orphan .sha256 files that look like live backups.
-      const sidecar = join(BACKUPS_DIR, `${f}.sha256`);
-      if (existsSync(sidecar)) unlinkSync(sidecar);
-    } catch (e) {
-      console.error(`cleanup failed: ${f}: ${e.message}`);
+      files.push(f); // Record archive deletion even if a sidecar cleanup fails.
+    } catch {
+      cleanupErrors.push({ file: f, stage: 'archive' });
+      continue; // Preserve every verification sidecar if archive deletion failed.
+    }
+    const sidecar = join(BACKUPS_DIR, `${f}.sha256`);
+    try {
+      if (canRemoveSidecar(f, sidecar)) {
+        if (existsSync(sidecar)) unlinkSync(sidecar);
+      }
+    } catch {
+      cleanupErrors.push({ file: f, stage: 'sidecar' });
+    }
+    for (const suffix of ['.manifest.json', '.verification.json', '.verification-failure.json']) {
+      const extra = join(BACKUPS_DIR, `${f}${suffix}`);
+      try {
+        if (canRemoveSidecar(f, extra)) unlinkSync(extra);
+      } catch {
+        cleanupErrors.push({ file: f, stage: 'sidecar' });
+      }
     }
   }
-  return toDelete;
+  return { files, cleanupErrors };
+}
+
+async function runIsolatedDrill(archivePath, checksum) {
+  return withNetworkEgressDisabled(() => {
+    const root = mkdtempSync(join(tmpdir(), 'memphis-runner-drill-'));
+    try {
+      const { manifest, results } = inspectRecoveryArchive(archivePath, checksum, root);
+      if (!manifest || results.blocksChecked === 0) {
+        throw Object.assign(new Error('No verified chain in archive'), {
+          reason: 'no-chain-data-in-archive',
+        });
+      }
+      return { format: manifest.format, ...results };
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 }
 
 async function main() {
@@ -196,7 +309,7 @@ async function main() {
           continue;
         }
         try {
-          if (statSync(join(DATA_DIR, child)).isDirectory()) walk(child);
+          if (lstatSync(join(DATA_DIR, child)).isDirectory()) walk(child);
         } catch {
           /* raced away */
         }
@@ -207,8 +320,36 @@ async function main() {
     return;
   }
 
+  // The legacy timer uses the default scheduled tag. Never double-run
+  // an occurrence owned by the persisted builtin or override a disabled job.
+  const tasksFile = join(DATA_DIR, 'config/scheduler/tasks.json');
+  if (tag === 'scheduled' && existsSync(tasksFile)) {
+    const tasks = JSON.parse(readFileSync(tasksFile, 'utf8'));
+    if (!Array.isArray(tasks)) throw new Error('Invalid scheduler state');
+    if (
+      tasks.some(
+        (task) =>
+          task.id === 'builtin-scheduled-backup' ||
+          (task.command?.type === 'builtin' && task.command.job === 'scheduled-backup'),
+      )
+    ) {
+      console.log(
+        JSON.stringify({
+          ok: true,
+          published: false,
+          skipped: true,
+          reason: 'builtin-scheduler-authority',
+        }),
+      );
+      return;
+    }
+  }
   process.umask(0o077);
+  if (!lstatSync(DATA_DIR).isDirectory()) throw new Error('Invalid source directory');
   ensureDir(BACKUPS_DIR);
+  if (!lstatSync(BACKUPS_DIR).isDirectory() || existsSync(backupPath))
+    throw new Error('Unsafe publication target');
+  const watermarkBefore = captureRecoveryWatermark(DATA_DIR);
   const dbSnapshot = await snapshotDatabases({
     memphisRoot: DATA_DIR,
     dataDir: REPO_ROOT ? join(resolve(REPO_ROOT), 'data') : undefined,
@@ -218,6 +359,7 @@ async function main() {
         ? resolve(REPO_ROOT, process.env.DATABASE_URL.slice(5))
         : undefined),
   });
+  let manifestDir = null;
   try {
     if (!dbSnapshot.ok) {
       console.log(
@@ -231,20 +373,36 @@ async function main() {
       process.exitCode = 1;
       return;
     }
-    tarArgs.splice(-3, 3, ...databaseSnapshotTarArgs(dbSnapshot, DATA_DIR));
+    manifestDir = mkdtempSync(join(tmpdir(), 'memphis-runner-manifest-'));
+    chmodSync(manifestDir, 0o700);
+    const manifestBase = sourceManifest(
+      DATA_DIR,
+      fileName,
+      dbSnapshot,
+      watermarkBefore,
+      manifestDir,
+    );
+    writeFileSync(
+      join(manifestDir, RECOVERY_MANIFEST_FILENAME),
+      `${JSON.stringify(manifestBase, null, 2)}\n`,
+      { mode: 0o600, flag: 'wx' },
+    );
+    tarArgs.splice(
+      -3,
+      3,
+      ...databaseSnapshotTarArgs(dbSnapshot, DATA_DIR),
+      '-C',
+      manifestDir,
+      ...readdirSync(manifestDir),
+    );
     writeFileSync(partialPath, '', { flag: 'wx', mode: 0o600 });
     let tarOk = false;
     let tarErr = '';
     try {
       execFileSync('tar', tarArgs, { stdio: 'pipe', env: { ...process.env, LC_ALL: 'C' } });
       tarOk = true;
-    } catch (e) {
-      tarErr = `${e.message}${e.stderr ? ` | tar: ${String(e.stderr).trim()}` : ''}`;
-      // Keep diagnostics enabled: suppressing the warning also hides the
-      // evidence needed to distinguish directory churn from a real failure.
-      tarOk =
-        e.status === 1 &&
-        /file changed as we read it|file removed before we read it/.test(String(e.stderr ?? ''));
+    } catch {
+      tarErr = 'Archive creation failed or input changed';
     }
 
     if (!tarOk) {
@@ -258,32 +416,65 @@ async function main() {
     const size = statSync(partialPath).size;
     const checksum = sha256(partialPath);
 
-    // Validate BEFORE publishing. drillOk means the archive actually contains
-    // chain blocks, i.e. there is something to restore. It used to be computed
-    // after retention and never affected `ok`, so an archive with zero chain
-    // data reported success. Now it gates publication.
+    // Validate BEFORE publishing with an isolated extraction into a private
+    // directory: manifest, forbidden credential paths, actual chain JSON
+    // readability, SQLite integrity and index readability. A list-only check
+    // is not a drill. drillOk still gates publication.
     let drillOk = false;
+    let drillInfo = null;
+    let drillError = null;
+    let drillReason = null;
     let fileCount = 0;
     let listError = null;
+    let entries = null;
     try {
-      const listOutput = execFileSync('tar', ['-tzf', partialPath], { encoding: 'utf8' });
-      const entries = listOutput.split('\n').filter(Boolean);
-      verifyDatabaseSnapshotEntries(dbSnapshot, entries);
+      const listOutput = execFileSync('tar', ['-tzf', partialPath], {
+        encoding: 'utf8',
+        maxBuffer: 64 * 1024 * 1024,
+      });
+      const listed = listOutput.split('\n').filter(Boolean);
+      verifyDatabaseSnapshotEntries(dbSnapshot, listed);
+      entries = listed;
       fileCount = entries.length;
-      drillOk = entries.some((e) => /chains\/.+\.json/.test(e));
     } catch (e) {
       // tar's own stderr is the only thing that says WHY. Dropping it turned
       // five CI rounds into guesswork: the report said
       // `archive-not-listable` and nothing about which flag tar rejected.
       listError = `${e.message}${e.stderr ? ` | tar: ${String(e.stderr).trim()}` : ''}`;
     }
+    if (entries) {
+      try {
+        const credentialEntry = entries.find((entry) => isCredentialArchivePath(entry));
+        if (credentialEntry) {
+          throw Object.assign(new Error('standard archive contains credential material'), {
+            reason: 'credential-material-in-archive',
+          });
+        }
+        drillInfo = await runIsolatedDrill(partialPath, checksum);
+        drillOk = true;
+      } catch (e) {
+        drillError = 'Archive integrity check failed';
+        drillReason = e.reason ?? 'archive-drill-failed';
+      }
+    }
 
     // Sidecar `.sha256` is what `memphis backup verify` reads as the expected
     // value (backup.ts readChecksumHex -> `${archive}${CHECKSUM_SUFFIX}`).
     // Written against the PARTIAL path and renamed with the archive, so a
     // published archive never exists without its digest.
+    const captureWindow = compareRecoveryWatermarks(
+      watermarkBefore,
+      captureRecoveryWatermark(DATA_DIR),
+    );
+    if (!captureWindow.stable || sha256(partialPath) !== checksum)
+      throw new Error('Source changed');
     const partialSidecar = `${partialPath}.sha256`;
-    writeFileSync(partialSidecar, `${checksum}  ${fileName}\n`, { encoding: 'utf8', mode: 0o600 });
+    writeFileSync(partialSidecar, `${checksum}  ${fileName}\n`, {
+      encoding: 'utf8',
+      mode: 0o600,
+      flag: 'wx',
+      flush: true,
+    });
 
     if (!drillOk) {
       // Do NOT rename. Keep the artifact for diagnosis but never expose it
@@ -293,11 +484,14 @@ async function main() {
           {
             ok: false,
             published: false,
-            reason: listError ? 'archive-not-listable' : 'no-chain-data-in-archive',
+            reason: listError
+              ? 'archive-not-listable'
+              : (drillReason ?? 'no-chain-data-in-archive'),
             // Collected and then dropped: six CI rounds of this PR were spent
             // inferring the cause from the reason string alone. Whatever tar
             // said belongs in the report that says the archive is unusable.
             ...(listError ? { listError } : {}),
+            ...(drillError ? { drillError } : {}),
             partial: partialPath,
             fileCount,
             dbSnapshot,
@@ -310,44 +504,145 @@ async function main() {
       return;
     }
 
-    // Publish: sidecar first, then the archive itself. A reader that sees the
-    // archive therefore always finds its digest already present.
-    const finalSidecar = `${backupPath}.sha256`;
-    renameSync(partialSidecar, finalSidecar);
-    renameSync(partialPath, backupPath);
-    // Operator data: 0600, matching the source files it was created from.
-    // The archives were previously world-readable at 0664 (umask 002).
-    chmodSync(backupPath, 0o600);
-    if (existsSync(finalSidecar)) chmodSync(finalSidecar, 0o600);
-
-    // Retention runs AFTER publication, so it can only ever delete archives
-    // that already passed validation.
-    const deleted = cleanupOldBackups(keep);
-
-    console.log(
-      JSON.stringify(
-        {
-          ok: true,
-          path: backupPath,
-          file: fileName,
-          tag,
-          size,
-          checksum: `sha256:${checksum}`,
-          fileCount,
-          dbSnapshot,
-          drillOk,
-          cleanupDeleted: deleted,
+    // Publish: the archive is the last file to become visible.
+    const publishLock = await acquireRecoveryLock(BACKUPS_DIR);
+    try {
+      const finalSidecar = `${backupPath}.sha256`;
+      if (existsSync(finalSidecar)) throw new Error('Checksum already exists');
+      chmodSync(partialPath, 0o600);
+      const manifestSidecar = `${backupPath}.manifest.json`;
+      writeFileSync(
+        manifestSidecar,
+        `${JSON.stringify({ ...manifestBase, captureWindow }, null, 2)}\n`,
+        { encoding: 'utf8', mode: 0o600, flag: 'wx', flush: true },
+      );
+      chmodSync(manifestSidecar, 0o600);
+      const verificationSidecar = `${backupPath}.verification.json`;
+      const verificationRecord = {
+        schemaVersion: 1,
+        kind: 'backup-verification',
+        archive: fileName,
+        archiveSha256: checksum,
+        verifiedAt: new Date().toISOString(),
+        ok: true,
+        format: drillInfo.format,
+        manifestVerified: true,
+        isolated: true,
+        networkEgress: 'disabled',
+        counts: {
+          chainsChecked: drillInfo.chainsChecked,
+          blocksChecked: drillInfo.blocksChecked,
+          databasesChecked: drillInfo.databasesChecked,
+          indexesChecked: drillInfo.indexesChecked,
         },
-        null,
-        2,
-      ),
-    );
+        identityChecked: drillInfo.identityChecked,
+        credentialRecovery: 'not-included',
+        legacyTier2ReenrollmentRequired: drillInfo.legacyTier2ReenrollmentRequired,
+        credentialPackage: null,
+        watermark: manifestBase.watermark,
+      };
+      const partialFd = openSync(
+        partialPath,
+        constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+      );
+      try {
+        fsyncSync(partialFd);
+      } finally {
+        closeSync(partialFd);
+      }
+      const pendingPath = backupPath + PUBLICATION_PENDING_SUFFIX;
+      writeFileSync(pendingPath, 'publication pending\n', { flag: 'wx', mode: 0o600, flush: true });
+      syncDirectory(BACKUPS_DIR);
+      renameSync(partialSidecar, finalSidecar);
+      renameSync(partialPath, backupPath);
+      let publicationUncertain = false;
+      try {
+        syncDirectory(BACKUPS_DIR);
+        writeFileSync(
+          verificationSidecar,
+          `${JSON.stringify(
+            usableRecoveryPepper(process.env.MEMPHIS_VAULT_PEPPER)
+              ? authenticateVerificationRecord(verificationRecord, process.env.MEMPHIS_VAULT_PEPPER)
+              : verificationRecord,
+            null,
+            2,
+          )}\n`,
+          { encoding: 'utf8', mode: 0o600, flag: 'wx', flush: true },
+        );
+        chmodSync(verificationSidecar, 0o600);
+        syncDirectory(BACKUPS_DIR);
+        unlinkSync(pendingPath);
+        syncDirectory(BACKUPS_DIR);
+      } catch {
+        publicationUncertain = true;
+      }
+      if (publicationUncertain) {
+        // The archive is complete and visible; evidence may be incomplete. Never report
+        // published:false or delete them because a durability sync failed.
+        console.log(
+          JSON.stringify(
+            {
+              ok: false,
+              published: true,
+              publicationState: 'present-uncertain',
+              path: backupPath,
+              file: fileName,
+              tag,
+              size,
+              checksum: `sha256:${checksum}`,
+              fileCount,
+              dbSnapshot,
+              drillOk,
+              format: drillInfo.format,
+              manifestVerified: true,
+              captureWindow,
+            },
+            null,
+            2,
+          ),
+        );
+        process.exitCode = 1;
+        return;
+      }
+
+      // Retention runs AFTER publication, so it can only ever delete archives
+      // that already passed validation. It reports actual deletes and optional
+      // cleanupErrors like the CLI.
+      const deleted = cleanupOldBackups(keep);
+      console.log(
+        JSON.stringify(
+          {
+            ok: true,
+            path: backupPath,
+            file: fileName,
+            tag,
+            size,
+            checksum: `sha256:${checksum}`,
+            fileCount,
+            dbSnapshot,
+            drillOk,
+            format: drillInfo.format,
+            manifestVerified: true,
+            captureWindow,
+            cleanupDeleted: deleted.files,
+            ...(deleted.cleanupErrors.length ? { cleanupErrors: deleted.cleanupErrors } : {}),
+          },
+          null,
+          2,
+        ),
+      );
+    } finally {
+      publishLock.release();
+    }
   } finally {
     cleanupDatabaseSnapshots(dbSnapshot);
+    if (manifestDir) rmSync(manifestDir, { recursive: true, force: true });
   }
 }
 
-main().catch((error) => {
-  console.log(JSON.stringify({ ok: false, published: false, error: error.message }));
+main().catch(() => {
+  console.log(
+    JSON.stringify({ ok: false, published: false, error: 'Backup failed before publication' }),
+  );
   process.exitCode = 1;
 });

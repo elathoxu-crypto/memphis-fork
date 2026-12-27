@@ -366,9 +366,31 @@ enum ProviderKind {
     Anthropic,
 }
 
+const OLLAMA_DEFAULT_CONTEXT: u32 = 8192;
+const OLLAMA_DEFAULT_OUTPUT: u32 = 4096;
+
+#[derive(Clone)]
+struct OllamaRuntimeSettings {
+    num_ctx: u32,
+    num_predict: u32,
+    // Snapshot obtained from this provider's exact /api/tags endpoint. The
+    // guard populates it before native chat; requests reuse that same bound.
+    model_limits: std::sync::Arc<std::sync::Mutex<Vec<(String, Option<u32>)>>>,
+}
+
+impl OllamaRuntimeSettings {
+    fn context(&self, model: &str) -> Option<u32> {
+        let canonical = if model.contains(':') { model.to_string() } else { format!("{model}:latest") };
+        let limits = self.model_limits.lock().ok()?;
+        let installed = limits.iter().find(|(name, _)| name == model || name == &canonical)?.1?;
+        Some(self.num_ctx.min(installed))
+    }
+}
+
 #[derive(Clone)]
 pub struct ProviderRuntime {
     codex: Option<CodexBridge>,
+    ollama: Option<OllamaRuntimeSettings>,
     kind: ProviderKind,
     name: String,
     base_url: Option<String>,
@@ -421,6 +443,32 @@ impl ProviderRuntime {
         self.model_capability(model)
             .context_window_tokens
             .map(u64::from)
+    }
+
+    /// Reserve at most the local provider's configured output budget. The
+    /// fallback may lower this further; it must never inherit a larger
+    /// remote generation budget or reserve the entire local context.
+    pub(crate) fn effective_max_output_tokens(&self, requested: Option<u32>) -> u32 {
+        if let Some(settings) = &self.ollama {
+            requested.unwrap_or(settings.num_predict)
+                .min(settings.num_predict)
+                .min((settings.context(self.default_model()).unwrap_or(settings.num_ctx) / 2).max(1))
+                .max(1)
+        } else {
+            requested.unwrap_or(2048)
+        }
+    }
+
+    fn ollama_request_options(&self, model: &str, opts: &ChatRequestOptions) -> Value {
+        let context = self.ollama.as_ref().map(|settings| {
+            settings.context(model).unwrap_or(settings.num_ctx)
+        }).unwrap_or(OLLAMA_DEFAULT_CONTEXT);
+        let output = self.effective_max_output_tokens(opts.max_tokens).min((context / 2).max(1));
+        json!({
+            "temperature": opts.temperature.unwrap_or(0.7),
+            "num_predict": output,
+            "num_ctx": context,
+        })
     }
 
     /// Borrow the api_key or fail with an operator-actionable hint.
@@ -712,22 +760,20 @@ impl ProviderRuntime {
         } else {
             ollama_messages
         };
-        let body = post_json(
+        let body = post_response_with_provider(
             format!("{}/api/chat", base_url.trim_end_matches('/')).as_str(),
             json!({
                 "model": model,
                 "messages": all_messages,
                 "stream": false,
-                "options": {
-                    "temperature": opts.temperature.unwrap_or(0.7),
-                    "num_predict": opts.max_tokens.unwrap_or(2048),
-                },
+                "options": self.ollama_request_options(model, opts),
                 "tools": build_tools_json(tools),
             }),
             None,
             self.timeout_ms,
             &[],
-        )?;
+            Some("ollama"),
+        )?.into_json::<Value>().map_err(|error| OperatorError::Message(format!("invalid ollama response: {error}")))?;
         let message = body.get("message").cloned().unwrap_or(Value::Null);
         // The non-streaming Ollama response is terminal only when it says so.
         // A missing or false `done` is an unterminated answer, not a completion.
@@ -805,10 +851,7 @@ impl ProviderRuntime {
                 "model": model,
                 "messages": all_messages,
                 "stream": true,
-                "options": {
-                    "temperature": opts.temperature.unwrap_or(0.7),
-                    "num_predict": opts.max_tokens.unwrap_or(2048),
-                },
+                "options": self.ollama_request_options(model, opts),
                 "tools": build_tools_json(tools),
             }),
             None,
@@ -1634,6 +1677,8 @@ impl ProviderRuntime {
                     "gpt-5.6-sol".to_string(),
                     "gpt-6.1-sol-max".to_string(),
                     "gpt-6.1-sol".to_string(),
+                    "gpt-6-luna-low".to_string(),
+                    "gpt-6-luna".to_string(),
                 ];
                 if let Some(codex) = self.codex.as_ref() {
                     for slug in codex.account_model_slugs() {
@@ -1679,6 +1724,11 @@ impl ProviderRuntime {
     }
 
     fn fetch_ollama_models(&self) -> Result<Vec<String>, OperatorError> {
+        if let Some(settings) = &self.ollama {
+            if let Ok(mut cached) = settings.model_limits.lock() {
+                cached.clear();
+            }
+        }
         let base_url = self
             .base_url
             .clone()
@@ -1688,17 +1738,53 @@ impl ProviderRuntime {
             None,
             3000,
         )?;
-        Ok(body
-            .get("models")
-            .and_then(Value::as_array)
-            .map(|models| {
-                models
-                    .iter()
-                    .filter_map(|model| model.get("name").and_then(Value::as_str))
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_else(|| vec![self.default_model.clone()]))
+        let limits = body.get("models").and_then(Value::as_array).map(|models| {
+            models.iter().filter_map(|model| {
+                let name = model.get("name").and_then(Value::as_str)?.to_string();
+                let context = model.get("details").and_then(|details| details.get("context_length"))
+                    .and_then(Value::as_u64).and_then(|value| u32::try_from(value).ok()).filter(|value| *value > 0);
+                Some((name, context))
+            }).collect::<Vec<_>>()
+        }).unwrap_or_default();
+        let names = limits.iter().map(|(name, _)| name.clone()).collect();
+        if let Some(settings) = &self.ollama {
+            if let Ok(mut cached) = settings.model_limits.lock() {
+                *cached = limits;
+            }
+        }
+        Ok(names)
+    }
+
+    fn ollama_installed_context(&self, model: &str) -> Option<u32> {
+        let settings = self.ollama.as_ref()?;
+        self.fetch_ollama_models().ok()?;
+        if let Some(context) = settings.context(model) { return Some(context); }
+        // Older versions omit context_length from /api/tags. Only ask /api/show
+        // for an already-listed local model; this does not pull or load it.
+        let canonical = if model.contains(':') { model.to_string() } else { format!("{model}:latest") };
+        let name = settings.model_limits.lock().ok()?.iter()
+            .find(|(name, _)| name == model || name == &canonical)?.0.clone();
+        let base_url = self.base_url.as_deref().unwrap_or("http://127.0.0.1:11434");
+        let body = post_response_with_provider(
+            format!("{}/api/show", base_url.trim_end_matches('/')).as_str(),
+            json!({"model": name}), None, 3000, &[], Some("ollama")
+        ).ok()?.into_json::<Value>().ok()?;
+        let info = body.get("model_info").and_then(Value::as_object)?;
+        let value = if let Some(architecture) = info.get("general.architecture").and_then(Value::as_str) {
+            info.get(&format!("{architecture}.context_length"))?
+        } else {
+            let mut candidates = info.iter().filter(|(key, _)| key.ends_with(".context_length"));
+            let (_, value) = candidates.next()?;
+            if candidates.next().is_some() { return None; }
+            value
+        };
+        let context = value.as_u64().and_then(|value| u32::try_from(value).ok()).filter(|value| *value > 0)?;
+        if let Ok(mut cached) = settings.model_limits.lock() {
+            if let Some((_, limit)) = cached.iter_mut().find(|(candidate, _)| candidate == &name) {
+                *limit = Some(context);
+            }
+        }
+        Some(settings.num_ctx.min(context))
     }
 
     fn model_capability(&self, model: &str) -> ModelCapabilitySummary {
@@ -1710,10 +1796,13 @@ impl ProviderRuntime {
                 // The documented API ceiling only bounds that grant from
                 // above, because the grant is what the server enforces.
                 let slug = resolve_codex_model_slug(&normalized);
-                let account = self
+                let account_model = self
                     .codex
                     .as_ref()
-                    .and_then(|codex| codex.account_context_window(slug));
+                    .and_then(|codex| codex.account_model(slug));
+                let account = account_model
+                    .as_ref()
+                    .and_then(|model| model.account_context_window);
                 let declared = if CODEX_FAMILY_MODELS.contains(&slug) {
                     Some(CODEX_FAMILY_CONTEXT_WINDOW)
                 } else {
@@ -1721,19 +1810,20 @@ impl ProviderRuntime {
                 };
                 let window = match (declared, account) {
                     (Some(declared), Some(account)) => Some(declared.min(account)),
-                    (Some(declared), None) => Some(declared),
+                    // A catalog entry with malformed grant metadata is not
+                    // evidence that the larger declared/API ceiling is usable.
+                    (Some(declared), None) if account_model.is_none() => Some(declared),
+                    (Some(_), None) => None,
                     (None, Some(account)) => Some(account),
                     (None, None) => None,
                 };
-                (window.map(|tokens| tokens as u32), false)
+                (window.and_then(|tokens| u32::try_from(tokens).ok()), false)
             }
             ProviderKind::LocalFallback => (Some(2048), false),
-            ProviderKind::Ollama => (
-                Some(8192),
-                normalized.contains("llava")
-                    || normalized.contains("vision")
-                    || normalized.contains("moondream"),
-            ),
+            ProviderKind::Ollama => {
+                let context = self.ollama_installed_context(model);
+                (context, normalized.contains("llava") || normalized.contains("vision") || normalized.contains("moondream"))
+            }
             ProviderKind::SharedLlm | ProviderKind::DecentralizedLlm => (
                 Some(openai_compatible_context_window_tokens(&normalized)),
                 openai_compatible_supports_vision(&normalized),
@@ -2088,6 +2178,7 @@ pub fn resolve_provider(
     match name {
         "openai" => Ok(ProviderRuntime {
             codex: Some(CodexBridge::from_config(config)?),
+            ollama: None,
             kind: ProviderKind::OpenAiCodex,
             name: "openai".into(),
             base_url: None,
@@ -2101,6 +2192,7 @@ pub fn resolve_provider(
         }),
         "local-fallback" => Ok(ProviderRuntime {
             codex: None,
+            ollama: None,
             kind: ProviderKind::LocalFallback,
             name: "local-fallback".to_string(),
             base_url: None,
@@ -2119,6 +2211,7 @@ pub fn resolve_provider(
             };
             Ok(ProviderRuntime {
                 codex: None,
+                ollama: None,
                 kind: ProviderKind::SharedLlm,
                 name: "shared-llm".to_string(),
                 base_url: config.env("SHARED_LLM_API_BASE").map(ToString::to_string),
@@ -2144,6 +2237,7 @@ pub fn resolve_provider(
             };
             Ok(ProviderRuntime {
                 codex: None,
+                ollama: None,
                 kind: ProviderKind::DecentralizedLlm,
                 name: "decentralized-llm".to_string(),
                 base_url: config
@@ -2160,6 +2254,13 @@ pub fn resolve_provider(
         }
         "ollama" => Ok(ProviderRuntime {
             codex: None,
+            ollama: Some(OllamaRuntimeSettings {
+                num_ctx: config.env("OLLAMA_NUM_CTX").and_then(|value| value.parse::<u32>().ok())
+                    .filter(|value| (512..=131_072).contains(value)).unwrap_or(OLLAMA_DEFAULT_CONTEXT),
+                num_predict: config.env("OLLAMA_NUM_PREDICT_OFFLINE").and_then(|value| value.parse::<u32>().ok())
+                    .filter(|value| (64..=32_768).contains(value)).unwrap_or(OLLAMA_DEFAULT_OUTPUT),
+                model_limits: Default::default(),
+            }),
             kind: ProviderKind::Ollama,
             name: "ollama".to_string(),
             base_url: config
@@ -2172,7 +2273,8 @@ pub fn resolve_provider(
                 .env("OLLAMA_MODEL")
                 .unwrap_or("qwen2.5-coder:3b")
                 .to_string(),
-            timeout_ms,
+            timeout_ms: config.env("OLLAMA_REQUEST_TIMEOUT_MS").and_then(|value| value.parse::<u64>().ok())
+                .filter(|value| (1000..=3_600_000).contains(value)).unwrap_or(300_000),
         }),
         "minimax" => {
             let (api_key, api_key_missing_hint) =
@@ -2184,6 +2286,7 @@ pub fn resolve_provider(
                 .unwrap_or(timeout_ms);
             Ok(ProviderRuntime {
                 codex: None,
+                ollama: None,
                 kind: ProviderKind::Minimax,
                 name: "minimax".to_string(),
                 base_url: config
@@ -2203,6 +2306,7 @@ pub fn resolve_provider(
                 resolve_api_key_with_diagnostic(config, "DEEPSEEK_VAULT_KEY", "DEEPSEEK_API_KEY")?;
             Ok(ProviderRuntime {
                 codex: None,
+                ollama: None,
                 kind: ProviderKind::Deepseek,
                 name: "deepseek".to_string(),
                 base_url: config
@@ -2223,6 +2327,7 @@ pub fn resolve_provider(
                 resolve_api_key_with_diagnostic(config, "GLM_VAULT_KEY", "GLM_API_KEY")?;
             Ok(ProviderRuntime {
                 codex: None,
+                ollama: None,
                 kind: ProviderKind::Glm,
                 name: "glm".to_string(),
                 base_url: config
@@ -2244,6 +2349,7 @@ pub fn resolve_provider(
             };
             Ok(ProviderRuntime {
                 codex: None,
+                ollama: None,
                 kind: ProviderKind::Anthropic,
                 name: "anthropic".to_string(),
                 base_url: config
@@ -2984,7 +3090,14 @@ fn post_response_with_provider(
     extra_headers: &[(&str, &str)],
     provider_name: Option<&str>,
 ) -> Result<ureq::Response, OperatorError> {
-    let request = ureq::post(url)
+    // The generation request must not be redirected or use a pooled socket:
+    // only a fresh socket connection failure proves no request was submitted.
+    let mut builder = ureq::builder().redirects(0);
+    if provider_name == Some("ollama") && is_literal_loopback_http(url) {
+        builder = builder.try_proxy_from_env(false);
+    }
+    let agent = builder.build();
+    let request = agent.post(url)
         .timeout(Duration::from_millis(timeout_ms))
         .set("Content-Type", "application/json");
     send_json_request(request, payload, url, bearer_token, extra_headers, provider_name)
@@ -3088,8 +3201,11 @@ fn post_stream_response_with_provider(
     extra_headers: &[(&str, &str)],
     provider_name: Option<&str>,
 ) -> Result<ureq::Response, OperatorError> {
-    let agent = ureq::builder()
-        .timeout_connect(Duration::from_millis(connect_timeout_ms))
+    let mut builder = ureq::builder().redirects(0);
+    if provider_name == Some("ollama") && is_literal_loopback_http(url) {
+        builder = builder.try_proxy_from_env(false);
+    }
+    let agent = builder.timeout_connect(Duration::from_millis(connect_timeout_ms))
         .timeout_read(Duration::from_millis(read_idle_timeout_ms))
         .timeout_write(Duration::from_millis(read_idle_timeout_ms))
         .build();
@@ -3102,6 +3218,15 @@ fn post_stream_response_with_provider(
 ///
 /// Shared by the total-deadline request path and the streaming path
 /// so both report the same errors for the same provider failures.
+fn is_literal_loopback_http(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("http://") else { return false; };
+    let authority = rest.split('/').next().unwrap_or_default();
+    ["127.0.0.1", "[::1]"].iter().any(|host| {
+        authority == *host || authority.strip_prefix(*host).and_then(|suffix| suffix.strip_prefix(':'))
+            .is_some_and(|port| !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit()) && port.parse::<u16>().is_ok_and(|number| number > 0))
+    })
+}
+
 fn send_json_request(
     mut request: ureq::Request,
     payload: Value,
@@ -3156,9 +3281,19 @@ fn send_json_request(
             ) }
         }
         ureq::Error::Transport(error) => {
-            let transient = matches!(error.kind(), ureq::ErrorKind::Dns | ureq::ErrorKind::ConnectionFailed | ureq::ErrorKind::Io | ureq::ErrorKind::ProxyConnect);
-            OperatorError::ProviderTransport { transient, message: format!("provider request failed: {url}: {error}") }
+            // These kinds arise while opening the first fresh socket. With
+            // redirects disabled, no prior HTTP generation request was sent.
+            if matches!(error.kind(), ureq::ErrorKind::Dns | ureq::ErrorKind::ConnectionFailed | ureq::ErrorKind::ProxyConnect) {
+                OperatorError::ProviderNetworkUnavailableBeforeRequest
+            } else {
+                let transient = matches!(error.kind(), ureq::ErrorKind::Io);
+                OperatorError::ProviderTransport { transient, message: format!("provider request failed: {url}: {error}") }
+            }
         },
+    }).and_then(|response| {
+        if (300..400).contains(&response.status()) {
+            Err(OperatorError::ProviderHttp { status: response.status(), message: "provider generation redirects are not followed".into() })
+        } else { Ok(response) }
     })
 }
 
@@ -3327,7 +3462,9 @@ fn get_json(
     bearer_token: Option<&str>,
     timeout_ms: u64,
 ) -> Result<Value, OperatorError> {
-    let mut request = ureq::get(url).timeout(Duration::from_millis(timeout_ms));
+    let mut request = if is_literal_loopback_http(url) {
+        ureq::builder().redirects(0).try_proxy_from_env(false).build().get(url)
+    } else { ureq::get(url) }.timeout(Duration::from_millis(timeout_ms));
     if let Some(token) = bearer_token {
         request = request.set("Authorization", &format!("Bearer {token}"));
     }
@@ -4030,6 +4167,7 @@ mod tests {
         assert!(provider.api_key.is_none());
         assert!(provider.list_models().contains(&"astra-gtp6-max".into()));
         assert!(provider.list_models().contains(&"gpt-5.6-sol-max".into()));
+        assert!(provider.list_models().contains(&"gpt-6-luna-low".into()));
         assert_eq!(
             provider
                 .model_capability("astra-gtp6-max")
@@ -4065,6 +4203,8 @@ mod tests {
             r#"{"models":[
                 {"slug":"gpt-6.1-sol","display_name":"GPT-6.1-Sol","visibility":"list","context_window":500000,"effective_context_window_percent":95},
                 {"slug":"gpt-6-astra","display_name":"GPT-6-Astra","visibility":"list","context_window":272000,"effective_context_window_percent":95},
+                {"slug":"gpt-6-luna","display_name":"GPT-6-Luna","visibility":"list","context_window":100000,"effective_context_window_percent":95},
+                {"slug":"gpt-5.6-sol","display_name":"GPT-5.6-Sol","visibility":"list","context_window":100000,"effective_context_window_percent":0},
                 {"slug":"gpt-reserve","display_name":"GPT-Reserve","visibility":"hide","context_window":272000,"effective_context_window_percent":95}
             ]}"#,
         )
@@ -4081,6 +4221,8 @@ mod tests {
         let models = provider.list_models();
         assert!(models.contains(&"gpt-6.1-sol".to_string()));
         assert!(models.contains(&"gpt-6.1-sol-max".to_string()));
+        assert!(models.contains(&"gpt-6-luna-low".to_string()));
+        assert!(models.contains(&"gpt-6-luna".to_string()));
         // A model the CLI hides from its own picker is not offered.
         assert!(!models.contains(&"gpt-reserve".to_string()));
 
@@ -4104,6 +4246,24 @@ mod tests {
                 .context_window_tokens,
             Some(258_400)
         );
+        assert_eq!(
+            provider
+                .model_capability("gpt-6-luna-low")
+                .context_window_tokens,
+            Some(95_000)
+        );
+        assert_eq!(
+            provider
+                .model_capability("gpt-6-luna")
+                .context_window_tokens,
+            Some(95_000)
+        );
+        assert_eq!(
+            provider
+                .model_capability("gpt-5.6-sol-max")
+                .context_window_tokens,
+            None
+        );
         std::fs::remove_dir_all(&root).ok();
     }
 
@@ -4126,6 +4286,12 @@ mod tests {
         assert_eq!(
             provider.model_capability("unknown-model").context_window_tokens,
             None
+        );
+        assert_eq!(
+            provider
+                .model_capability("gpt-6-luna-low")
+                .context_window_tokens,
+            Some(1_050_000)
         );
     }
 
@@ -4569,6 +4735,77 @@ mod tests {
                 "{model} must stay text-only"
             );
         }
+    }
+
+    #[test]
+    fn ollama_uses_configured_context_narrowed_by_installed_model_info() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for (method, body) in [
+                ("GET /api/tags", r#"{"models":[{"name":"tiny:latest"}]}"#),
+                ("POST /api/show", r#"{"model_info":{"general.architecture":"qwen2","qwen2.context_length":3072}}"#),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0_u8; 4096];
+                let received = stream.read(&mut request).unwrap();
+                assert!(String::from_utf8_lossy(&request[..received]).starts_with(method));
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let config = config_from(&[
+            ("OLLAMA_URL", &base_url),
+            ("OLLAMA_MODEL", "tiny:latest"),
+            ("OLLAMA_NUM_CTX", "4096"),
+            ("OLLAMA_NUM_PREDICT_OFFLINE", "256"),
+        ]);
+        let provider = resolve_provider(&config, Some("ollama")).unwrap();
+        assert_eq!(provider.declared_context_window_tokens("tiny:latest"), Some(3072));
+        let request = provider.ollama_request_options("tiny:latest", &ChatRequestOptions {
+            max_tokens: Some(4096), ..ChatRequestOptions::default()
+        });
+        assert_eq!(request["num_ctx"], 3072);
+        assert_eq!(request["num_predict"], 256);
+        assert_eq!(provider.effective_max_output_tokens(Some(4096)), 256);
+        assert_eq!(provider.effective_max_output_tokens(Some(128)), 128);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn ollama_reports_unknown_installed_context_without_catalog_evidence() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0_u8; 4096];
+            let _ = stream.read(&mut request).unwrap();
+            let body = r#"{"models":[]}"#;
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        });
+        let config = config_from(&[("OLLAMA_URL", &base_url), ("OLLAMA_NUM_CTX", "4096")]);
+        let provider = resolve_provider(&config, Some("ollama")).unwrap();
+        assert_eq!(provider.declared_context_window_tokens("uninstalled"), None);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn local_ollama_transport_refuses_generation_redirects_and_ambiguous_retry() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/api/chat", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0_u8; 4096];
+            let _ = stream.read(&mut request).unwrap();
+            write!(stream, "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/api/chat\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        });
+        let error = post_response_with_provider(&url, json!({}), None, 1000, &[], Some("ollama")).unwrap_err();
+        assert!(matches!(error, OperatorError::ProviderHttp { status: 302, .. }));
+        server.join().unwrap();
+        let unavailable = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = unavailable.local_addr().unwrap();
+        drop(unavailable);
+        let error = post_response_with_provider(&format!("http://{address}/api/chat"), json!({}), None, 1000, &[], Some("ollama")).unwrap_err();
+        assert!(matches!(error, OperatorError::ProviderNetworkUnavailableBeforeRequest));
     }
 
     #[test]

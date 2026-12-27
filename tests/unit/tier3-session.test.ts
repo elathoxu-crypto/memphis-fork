@@ -240,6 +240,25 @@ describe('TTL auto-expiry', () => {
     expect(expireEvents[0].details?.actorId).toBe('operator');
   });
 
+  it('durably removes an expired grant so a later clock rollback cannot revive it', () => {
+    vi.useFakeTimers();
+    const start = new Date('2026-04-13T10:00:00Z').getTime();
+    vi.setSystemTime(start);
+    provisionOperator('good-pass');
+    expect(
+      requestTier3Elevation({
+        surface: 'tui',
+        actorId: 'operator',
+        passphrase: 'good-pass',
+        rawEnv: testEnv,
+      }).ok,
+    ).toBe(true);
+    vi.setSystemTime(start + TIER_3_TTL_MS + 1);
+    expect(getActiveTier3Session('tui', 'operator', testEnv)).toBeNull();
+    vi.setSystemTime(start + TIER_3_TTL_MS - 1000);
+    expect(getActiveTier3Session('tui', 'operator', testEnv)).toBeNull();
+  });
+
   it('getTier3RemainingMs counts down toward zero', () => {
     vi.useFakeTimers();
     const start = new Date('2026-04-13T10:00:00Z').getTime();
@@ -394,9 +413,7 @@ describe('subscribeTier3Lifecycle (Sprint ν)', () => {
         rawEnv: testEnv,
       });
       await vi.advanceTimersByTimeAsync(TIER_3_TTL_MS + 1000);
-      const expired = events.filter(
-        (e) => e.session.actorId === 'bob' && e.kind === 'expired',
-      );
+      const expired = events.filter((e) => e.session.actorId === 'bob' && e.kind === 'expired');
       // Exactly one expiry — the original timer should have been
       // cancelled when we re-elevated.
       expect(expired).toHaveLength(1);

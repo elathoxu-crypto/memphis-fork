@@ -493,7 +493,11 @@ export function printModelsHuman(
   items: Array<{
     provider: string;
     model: string;
-    capabilities: { supports_streaming: boolean; supports_vision: boolean; context_window: number };
+    capabilities: {
+      supports_streaming: boolean;
+      supports_vision: boolean;
+      context_window: number | null;
+    };
   }>,
 ): void {
   if (items.length === 0) {
@@ -504,7 +508,7 @@ export function printModelsHuman(
   for (const item of items) {
     const caps = item.capabilities;
     console.log(
-      `${item.provider}  ${item.model}  streaming=${caps.supports_streaming} vision=${caps.supports_vision} context=${caps.context_window}`,
+      `${item.provider}  ${item.model}  streaming=${caps.supports_streaming} vision=${caps.supports_vision} context=${caps.context_window ?? 'unknown'}`,
     );
   }
 }

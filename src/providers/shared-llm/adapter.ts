@@ -4,6 +4,7 @@ import { SharedLlmClient } from './client.js';
 import type { LLMProvider } from '../../core/contracts/llm-provider.js';
 import { AppError } from '../../core/errors.js';
 import type { GenerateInput, GenerateResult, ProviderHealth } from '../../core/types.js';
+import { projectProviderHealth, providerHealthErrorFailure } from '../health-projection.js';
 
 export class SharedLlmProvider implements LLMProvider {
   public readonly name = 'shared-llm' as const;
@@ -11,13 +12,11 @@ export class SharedLlmProvider implements LLMProvider {
   constructor(private readonly client: SharedLlmClient) {}
 
   public async healthCheck(): Promise<ProviderHealth> {
-    const result = await this.client.healthCheck();
-    return {
-      name: this.name,
-      ok: result.ok,
-      latencyMs: result.latencyMs,
-      error: result.error,
-    };
+    try {
+      return projectProviderHealth(this.name, await this.client.healthCheck());
+    } catch (error) {
+      return { name: this.name, ok: false, ...providerHealthErrorFailure(error) };
+    }
   }
 
   public async generate(input: GenerateInput): Promise<GenerateResult> {

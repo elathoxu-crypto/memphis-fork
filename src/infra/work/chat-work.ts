@@ -15,6 +15,7 @@ import type {
 } from '../../core/types.js';
 import type { ConversationContextService } from '../../gateway/conversation-context-service.js';
 import { normalizeConversationId, resolveActorId } from '../../gateway/conversation-identity.js';
+import type { OfflineFallbackCandidate } from '../../gateway/offline-local-fallback.js';
 import { runTurnRuntime } from '../../gateway/turn-runtime.js';
 import type { OrchestrationService } from '../../modules/orchestration/service.js';
 import type { ChatMessage, ChatToolDefinition } from '../../providers/index.js';
@@ -254,8 +255,9 @@ export async function executeChatGeneratePayload(
         sessionId: payload.sessionId,
         persistSession: options.persistSession ?? true,
         providerCascade: degradation,
+        offlineFallback: orchestration.getOfflineFallbackProvider?.(runtimeProvider.name),
       });
-      if (degradation) {
+      if (degradation && !('degradation' in result && result.degradation)) {
         result = { ...result, degradation };
       }
     }
@@ -315,8 +317,9 @@ export async function executeChatGeneratePayload(
       sessionId: payload.sessionId,
       persistSession: options.persistSession ?? true,
       providerCascade: degradation,
+      offlineFallback: orchestration.getOfflineFallbackProvider?.(runtimeProvider.name),
     });
-    if (degradation) {
+    if (degradation && !('degradation' in result && result.degradation)) {
       result = { ...result, degradation };
     }
   }
@@ -426,6 +429,7 @@ async function runHttpTurn(
     sessionId?: string;
     persistSession?: boolean;
     providerCascade?: Pick<DegradationInfo, 'degraded' | 'tier' | 'reason'>;
+    offlineFallback?: OfflineFallbackCandidate;
   },
 ): Promise<{
   id: string;
@@ -435,6 +439,7 @@ async function runHttpTurn(
   usage?: GenerateResponse['usage'];
   telemetry?: RuntimeTelemetry;
   timingMs: number;
+  degradation?: DegradationInfo;
 }> {
   const actorId = resolveActorId(input.userId ?? input.sessionId ?? 'http:anonymous');
   const conversationId = normalizeConversationId(input.sessionId, actorId);
@@ -442,6 +447,7 @@ async function runHttpTurn(
     input: input.input,
     messages: input.messages,
     provider: runtimeProvider,
+    offlineFallback: input.offlineFallback,
     model: input.model,
     systemPrompt: input.systemPrompt,
     tools: input.tools,
@@ -454,7 +460,7 @@ async function runHttpTurn(
     providerCascade: input.providerCascade,
     persistSession:
       input.persistSession !== false && runtime.operatorChatSessionRepository && input.sessionId
-        ? ({ userText, assistantReply }) => {
+        ? ({ userText, assistantReply, model }) => {
             runtime.operatorChatSessionRepository?.appendMessages(conversationId, [
               {
                 role: 'user',
@@ -467,7 +473,7 @@ async function runHttpTurn(
                 content: assistantReply,
                 displayContent: assistantReply,
                 provider: 'http.chat.generate',
-                model: runtimeProvider.defaultModel(),
+                model: model ?? runtimeProvider.defaultModel(),
               },
             ]);
           }
@@ -476,12 +482,13 @@ async function runHttpTurn(
 
   return {
     id: `gen_${randomUUID()}`,
-    providerUsed: runtimeProvider.name,
+    providerUsed: turn.provider as RuntimeProvider['name'],
     modelUsed: turn.model,
     output: turn.output,
     usage: turn.usage,
     telemetry: turn.telemetry,
     timingMs: turn.timingMs,
+    ...(turn.degradation ? { degradation: turn.degradation } : {}),
   };
 }
 

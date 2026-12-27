@@ -1,11 +1,17 @@
 import { runRustTui } from './rust-tui.js';
-import type { ExecutionMode, ProviderName, ProviderCascadeResult } from '../../../core/types.js';
+import type {
+  DegradationInfo,
+  ExecutionMode,
+  ProviderName,
+  ProviderCascadeResult,
+} from '../../../core/types.js';
 import { buildRuntimeSystemPrompt } from '../../../gateway/agent-runtime.js';
 import {
   buildPrimaryConversationId,
   resolveLocalActorId,
 } from '../../../gateway/conversation-identity.js';
 import { createInProcessMemoryClient } from '../../../gateway/memory-client.js';
+import type { OfflineFallbackCandidate } from '../../../gateway/offline-local-fallback.js';
 import { createInProcessToolExecutor } from '../../../gateway/tool-executor.js';
 import type { InProcessToolExecutorDeps } from '../../../gateway/tool-executor.js';
 import { resolveInstallRoot } from '../../../infra/runtime/install-root.js';
@@ -129,6 +135,8 @@ async function handleAskSessionCommand(context: CliContext): Promise<boolean> {
   const askRuntime = { ...runtime, userId: resolveLocalActorId(process.env) };
   const askSessionRuntime = {
     provider: askRuntime.chatProvider,
+    offlineFallback: askRuntime.offlineFallback,
+    offlineSystemPrompt: askRuntime.offlineSystemPrompt,
     memory: askRuntime.memory,
     userId: askRuntime.userId,
     model,
@@ -231,18 +239,25 @@ async function renderChatLikeResult(
   }
 
   const result = await runInteractiveAgentTurn(runtime, request, cascade);
+  if (result.failure) {
+    process.exitCode = 1;
+    if (json) print({ ok: false, error: result.failure }, true);
+    else console.error(result.output);
+    return;
+  }
   const tagged = {
     ...result,
     mode: 'canonical' as const,
-    ...(cascade.degraded && {
-      degradation: {
-        degraded: cascade.degraded,
-        tier: cascade.tier,
-        originalProvider: cascade.originalRequested,
-        actualProvider: cascade.actualProvider,
-        reason: cascade.reason,
-      },
-    }),
+    ...(cascade.degraded &&
+      !result.degradation && {
+        degradation: {
+          degraded: cascade.degraded,
+          tier: cascade.tier,
+          originalProvider: cascade.originalRequested,
+          actualProvider: cascade.actualProvider,
+          reason: cascade.reason,
+        },
+      }),
   };
   if (json) print(tagged, true);
   else if (tui) printTuiAnswer(tagged);
@@ -263,6 +278,8 @@ async function handleAskSessionMode(context: CliContext): Promise<boolean> {
   const askRuntime = { ...runtime, userId: resolveLocalActorId(process.env) };
   const askSessionRuntime = {
     provider: askRuntime.chatProvider,
+    offlineFallback: askRuntime.offlineFallback,
+    offlineSystemPrompt: askRuntime.offlineSystemPrompt,
     memory: askRuntime.memory,
     userId: askRuntime.userId,
     model,
@@ -334,6 +351,7 @@ async function handleInteractiveChat(context: CliContext): Promise<boolean> {
     conversationId: runtime.conversationId,
     conversationContext: runtime.conversationContext,
     systemPrompt: runtime.systemPrompt,
+    offlineSystemPrompt: runtime.offlineSystemPrompt,
     tools: runtime.tools,
     toolExecutor: runtime.toolExecutor,
     persistSession: runtime.persistSession,
@@ -343,6 +361,8 @@ async function handleInteractiveChat(context: CliContext): Promise<boolean> {
 
 type ResolvedAgentRuntime = {
   chatProvider: RuntimeProvider;
+  offlineFallback?: OfflineFallbackCandidate;
+  offlineSystemPrompt: string;
   memory: ReturnType<typeof createInProcessMemoryClient>;
   userId: string;
   conversationId: string;
@@ -377,6 +397,8 @@ async function resolveAgentRuntime(options: {
   const container = options.context?.getContainer();
   const runtime = {
     chatProvider: cascade.provider,
+    offlineFallback: options.orchestration.getOfflineFallbackProvider?.(cascade.provider.name),
+    offlineSystemPrompt: options.systemPrompt ?? '',
     memory: createInProcessMemoryClient({ surface: 'cli.chat' }),
     userId: actorId,
     conversationId,
@@ -429,15 +451,19 @@ async function runInteractiveAgentTurn(
   },
   _cascade: ProviderCascadeResult,
 ): Promise<{
+  failure?: Awaited<ReturnType<typeof runChatTurn>>['failure'];
   id: string;
   providerUsed: string;
   modelUsed?: string;
   output: string;
   timingMs: number;
+  degradation?: DegradationInfo;
 }> {
   const result = await runChatTurn(
     {
       provider: runtime.chatProvider,
+      offlineFallback: runtime.offlineFallback,
+      offlineSystemPrompt: runtime.offlineSystemPrompt,
       memory: runtime.memory,
       userId: runtime.userId,
       conversationId: runtime.conversationId,
@@ -454,9 +480,11 @@ async function runInteractiveAgentTurn(
 
   return {
     id: `agent_${Date.now().toString(36)}`,
+    ...(result.failure ? { failure: result.failure } : {}),
     providerUsed: result.provider,
     modelUsed: result.model,
     output: result.output,
     timingMs: result.timingMs,
+    ...(result.degradation ? { degradation: result.degradation } : {}),
   };
 }

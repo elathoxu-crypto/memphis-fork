@@ -262,3 +262,6 @@ informator-atrakcje-promien-bisztynek.html
 oferta-wyjazd-*.html
 
 <!-- verify: cron-single -->
+
+# Autonomy build target (derived, 8+ GB)
+.memphis-autonomy-main-target/

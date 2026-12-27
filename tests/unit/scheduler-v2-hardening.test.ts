@@ -114,9 +114,9 @@ describe('scheduler v2 hardening', () => {
   it('cleans only scheduled backups when retention is tag-scoped', async () => {
     const backupRoot = mkdtempSync(join(tmpdir(), 'scheduler-backups-'));
     const entries = [
-      ['scheduled-new.tar.gz', 'scheduled', '2026-07-25T00:00:00.000Z'],
-      ['scheduled-old.tar.gz', 'scheduled', '2026-07-24T00:00:00.000Z'],
-      ['manual-critical.tar.gz', 'manual', '2026-01-01T00:00:00.000Z'],
+      ['scheduled-2026-07-25-00-00.tar.gz', 'scheduled', '2026-07-25T00:00:00.000Z'],
+      ['scheduled-2026-07-24-00-00.tar.gz', 'scheduled', '2026-07-24T00:00:00.000Z'],
+      ['manual-2026-01-01-00-00.tar.gz', 'manual', '2026-01-01T00:00:00.000Z'],
     ] as const;
     for (const [file] of entries) writeFileSync(join(backupRoot, file), file);
     writeFileSync(
@@ -135,9 +135,7 @@ describe('scheduler v2 hardening', () => {
     );
 
     const result = await cleanBackups({ backupRoot, keep: 1, tag: 'scheduled' });
-    expect(result.removed).toEqual(['scheduled-old.tar.gz']);
-    expect(readFileSync(join(backupRoot, 'manual-critical.tar.gz'), 'utf8')).toBe(
-      'manual-critical.tar.gz',
-    );
+    expect(result.removed).toEqual([entries[1][0]]);
+    expect(readFileSync(join(backupRoot, entries[2][0]), 'utf8')).toBe(entries[2][0]);
   });
 });

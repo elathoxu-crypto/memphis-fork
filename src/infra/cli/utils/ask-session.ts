@@ -21,6 +21,7 @@ import { createPinoLogger } from '../../logging/pino.js';
 const log = createPinoLogger();
 
 type AskGenerateResult = {
+  degradation?: Awaited<ReturnType<typeof runChatTurn>>['degradation'];
   telemetry?: RuntimeTelemetry;
   id: string;
   providerUsed: string;
@@ -41,7 +42,15 @@ type AskGenerateResult = {
 
 export type AskSessionRuntime = Pick<
   ChatState,
-  'provider' | 'memory' | 'userId' | 'model' | 'systemPrompt' | 'tools' | 'toolExecutor'
+  | 'provider'
+  | 'offlineFallback'
+  | 'offlineSystemPrompt'
+  | 'memory'
+  | 'userId'
+  | 'model'
+  | 'systemPrompt'
+  | 'tools'
+  | 'toolExecutor'
 >;
 
 function buildAskSessionState(
@@ -71,6 +80,7 @@ function toAskGenerateResult(result: Awaited<ReturnType<typeof runChatTurn>>): A
     timingMs: result.timingMs,
     usage: { outputTokens: estimateTokens(result.output) },
     ...(result.telemetry ? { telemetry: result.telemetry } : {}),
+    ...(result.degradation ? { degradation: result.degradation } : {}),
   };
 }
 
@@ -188,7 +198,15 @@ export async function runAskSessionTurn(params: {
     params.session,
     params.rawInput,
   );
-  const result = toAskGenerateResult(await runChatTurn(chatState, userTurn));
+  const turn = await runChatTurn(chatState, userTurn);
+  if (turn.failure) {
+    // Failed attempts are diagnostics, never completed session exchanges.
+    process.exitCode = 1;
+    if (params.json) print({ ok: false, error: turn.failure, session: params.session }, true);
+    else console.error(turn.output);
+    return { exit: false };
+  }
+  const result = toAskGenerateResult(turn);
 
   appendAskSessionExchange(params.session, params.rawInput, result.output);
 

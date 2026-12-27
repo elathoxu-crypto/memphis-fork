@@ -9,6 +9,11 @@
 //
 import { randomUUID } from 'node:crypto';
 
+import {
+  projectProviderHealth,
+  providerHealthErrorFailure,
+  providerHealthFailure,
+} from './health-projection.js';
 import type { ChatMessage, ChatOptions, ChatResponse, Provider } from './index.js';
 import { DEFAULT_MINIMAX_MODEL } from './minimax/config.js';
 import type { LLMProvider } from '../core/contracts/llm-provider.js';
@@ -18,6 +23,8 @@ import type { GenerateInput, GenerateResult, ProviderHealth, ProviderName } from
 export interface RuntimeProvider {
   readonly name: ProviderName;
   isConfigured(): boolean;
+  /** Positive local endpoint identity from the bound transport. */
+  isLocalEndpoint?(): boolean;
   isAvailable(): Promise<boolean>;
   listModels(): Promise<string[]>;
   defaultModel(): string;
@@ -130,28 +137,40 @@ export function isRuntimeProvider(
 }
 
 export function adaptChatProvider(provider: Provider): RuntimeProvider {
+  const localTransport = provider as Provider & { isLocalEndpoint?: () => boolean };
   return {
     name: provider.name as ProviderName,
     isConfigured: () => provider.isConfigured(),
+    ...(typeof localTransport.isLocalEndpoint === 'function'
+      ? { isLocalEndpoint: () => localTransport.isLocalEndpoint!() }
+      : {}),
     isAvailable: () => provider.isAvailable(),
     listModels: () => provider.listModels(),
     defaultModel: () => provider.defaultModel(),
     async healthCheck(): Promise<ProviderHealth> {
       const started = Date.now();
       try {
-        const ok = provider.isConfigured() && (await provider.isAvailable());
+        if (!provider.isConfigured()) {
+          return {
+            name: provider.name as ProviderName,
+            ok: false,
+            latencyMs: Date.now() - started,
+            ...providerHealthFailure('PROVIDER_NOT_CONFIGURED'),
+          };
+        }
+        const ok = await provider.isAvailable();
         return {
           name: provider.name as ProviderName,
           ok,
           latencyMs: Date.now() - started,
-          error: ok ? undefined : 'provider unavailable',
+          ...(ok ? {} : providerHealthFailure('PROVIDER_UNAVAILABLE')),
         };
       } catch (error) {
         return {
           name: provider.name as ProviderName,
           ok: false,
           latencyMs: Date.now() - started,
-          error: error instanceof Error ? error.message : String(error),
+          ...providerHealthErrorFailure(error),
         };
       }
     },
@@ -197,8 +216,11 @@ export function adaptGenerateProvider(
     name: provider.name,
     isConfigured: () => configured,
     async isAvailable(): Promise<boolean> {
-      const health = await provider.healthCheck();
-      return health.ok;
+      try {
+        return (await provider.healthCheck()).ok === true;
+      } catch {
+        return false;
+      }
     },
     async listModels(): Promise<string[]> {
       return listModels;
@@ -206,8 +228,12 @@ export function adaptGenerateProvider(
     defaultModel(): string {
       return defaultModel;
     },
-    healthCheck(): Promise<ProviderHealth> {
-      return provider.healthCheck();
+    async healthCheck(): Promise<ProviderHealth> {
+      try {
+        return projectProviderHealth(provider.name, await provider.healthCheck());
+      } catch (error) {
+        return { name: provider.name, ok: false, ...providerHealthErrorFailure(error) };
+      }
     },
     async chat(messages: ChatMessage[], opts?: ChatOptions): Promise<ChatResponse> {
       const result = await provider.generate(buildGenerateInputFromChat(messages, opts));

@@ -1,3 +1,5 @@
+import { EventEmitter } from 'node:events';
+
 import { describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
@@ -21,11 +23,12 @@ function makeApp() {
     post(path: string, handler: Handler) {
       routes.set(`POST ${path}`, handler);
     },
-    async call(method: string, path: string, request: Record<string, unknown>) {
+    async call(method: string, path: string, request: Record<string, unknown>, raw?: EventEmitter) {
       const handler = routes.get(`${method} ${path}`);
       if (!handler) throw new Error(`no route ${method} ${path}`);
       let statusCode = 200;
       const reply = {
+        raw,
         status(code: number) {
           statusCode = code;
           return {
@@ -108,6 +111,104 @@ describe('provider diagnostic HTTP routes (S3.7)', () => {
     ).resolves.toEqual(remoteDto);
     expect(mocks.probeCredential).toHaveBeenCalledWith('minimax', {}, process.env);
     expect(mocks.probeProvider).toHaveBeenCalledWith('anthropic', {}, process.env);
+  });
+
+  it('forwards an actual Fastify request signal', async () => {
+    const controller = new AbortController();
+    const app = makeApp();
+    registerProviderDiagnosticRoutes(app as never);
+    mocks.probeProvider.mockResolvedValue(fixedDto);
+    await app.call('POST', '/v1/providers/probe', {
+      body: { provider: 'minimax' },
+      signal: controller.signal,
+    });
+    expect(mocks.probeProvider).toHaveBeenLastCalledWith(
+      'minimax',
+      { signal: controller.signal },
+      process.env,
+    );
+  });
+
+  it('cancels when an unfinished response closes and removes the close listener', async () => {
+    const raw = Object.assign(new EventEmitter(), { writableFinished: false, destroyed: false });
+    mocks.probeProvider.mockImplementation(
+      (_provider, options: { signal: AbortSignal }) =>
+        new Promise((resolve) => {
+          options.signal.addEventListener('abort', () => resolve({ outcome: 'cancelled' }), {
+            once: true,
+          });
+        }),
+    );
+    const app = makeApp();
+    registerProviderDiagnosticRoutes(app as never);
+    const pending = app.call(
+      'POST',
+      '/v1/providers/probe',
+      { body: { provider: 'deepseek' } },
+      raw,
+    );
+    raw.emit('close');
+    await expect(pending).resolves.toEqual({ outcome: 'cancelled' });
+    expect(raw.listenerCount('close')).toBe(0);
+  });
+
+  it('does not misclassify a completed POST body close; still cancels when the response disconnects', async () => {
+    const raw = Object.assign(new EventEmitter(), { writableFinished: false, destroyed: false });
+    const request = new AbortController();
+    let seen: AbortSignal | undefined;
+    mocks.probeProvider.mockImplementation((_provider, options: { signal: AbortSignal }) => {
+      seen = options.signal;
+      return new Promise((resolve) => {
+        options.signal.addEventListener('abort', () => resolve({ outcome: 'cancelled' }), {
+          once: true,
+        });
+      });
+    });
+    const app = makeApp();
+    registerProviderDiagnosticRoutes(app as never);
+    const pending = app.call(
+      'POST',
+      '/v1/providers/probe',
+      {
+        body: { provider: 'deepseek' },
+        raw: { complete: true, aborted: false },
+        signal: request.signal,
+      },
+      raw,
+    );
+    request.abort(); // Simulates Fastify's generic raw request close.
+    expect(seen?.aborted).toBe(false);
+    raw.emit('close');
+    await expect(pending).resolves.toEqual({ outcome: 'cancelled' });
+    expect(raw.listenerCount('close')).toBe(0);
+  });
+
+  it('preserves explicit handler timeout cancellation after a completed POST body', async () => {
+    const raw = Object.assign(new EventEmitter(), { writableFinished: false, destroyed: false });
+    const request = new AbortController();
+    mocks.probeProvider.mockImplementation(
+      (_provider, options: { signal: AbortSignal }) =>
+        new Promise((resolve) => {
+          options.signal.addEventListener('abort', () => resolve({ outcome: 'cancelled' }), {
+            once: true,
+          });
+        }),
+    );
+    const app = makeApp();
+    registerProviderDiagnosticRoutes(app as never);
+    const pending = app.call(
+      'POST',
+      '/v1/providers/probe',
+      {
+        body: { provider: 'deepseek' },
+        raw: { complete: true, aborted: false },
+        signal: request.signal,
+      },
+      raw,
+    );
+    request.abort(Object.assign(new Error('handler timeout'), { code: 'FST_ERR_HANDLER_TIMEOUT' }));
+    await expect(pending).resolves.toEqual({ outcome: 'cancelled' });
+    expect(raw.listenerCount('close')).toBe(0);
   });
 
   it('rejects missing or malformed provider arguments with fixed errors', async () => {

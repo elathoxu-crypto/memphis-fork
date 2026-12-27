@@ -130,12 +130,16 @@ describe('credential.probe (local)', () => {
   });
 
   it('reports missing and placeholder credentials as fixed failures', async () => {
-    expect(await probeCredential('minimax', {}, { ...env, MINIMAX_API_KEY: undefined })).toMatchObject({
+    expect(
+      await probeCredential('minimax', {}, { ...env, MINIMAX_API_KEY: undefined }),
+    ).toMatchObject({
       credentialState: 'missing',
       outcome: 'not-configured',
       verification: { level: 'configuration', status: 'failed' },
     });
-    expect(await probeCredential('minimax', {}, { ...env, MINIMAX_API_KEY: 'sk-test' })).toMatchObject({
+    expect(
+      await probeCredential('minimax', {}, { ...env, MINIMAX_API_KEY: 'sk-test' }),
+    ).toMatchObject({
       credentialState: 'placeholder',
       outcome: 'placeholder',
       verification: { level: 'configuration', status: 'failed' },
@@ -265,8 +269,166 @@ describe('provider.probe (remote)', () => {
     },
   );
 
+  it.each(['minimax', 'deepseek', 'glm', 'anthropic'])(
+    'rejects oversized chunked decoded bytes for %s without buffering the body',
+    async (provider) => {
+      const cancel = vi.fn();
+      const next = [new Uint8Array(32_768), new Uint8Array(32_768), new Uint8Array(1)];
+      const stream = new ReadableStream<Uint8Array>(
+        {
+          pull(controller) {
+            controller.enqueue(next.shift()!);
+          },
+          cancel,
+        },
+        { highWaterMark: 0 },
+      );
+      const response = new Response(
+        stream,
+        provider === 'deepseek' || provider === 'anthropic'
+          ? { headers: { 'content-length': '1' } }
+          : {},
+      );
+      const text = vi.spyOn(response, 'text');
+      const json = vi.spyOn(response, 'json');
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async () => response),
+      );
+      const result = await probeProvider(
+        provider,
+        {},
+        { ...env, [provider.toUpperCase() + '_API_KEY']: sentinel },
+      );
+      expect(result.outcome).toBe('invalid-response');
+      expect(cancel).toHaveBeenCalledOnce();
+      expect(stream.locked).toBe(false);
+      expect(text).not.toHaveBeenCalled();
+      expect(json).not.toHaveBeenCalled();
+      expect(JSON.stringify([result, audit.mock.calls])).not.toContain(sentinel);
+    },
+  );
+
+  it('rejects oversized advertised length before reading any bytes', async () => {
+    const pull = vi.fn();
+    const cancel = vi.fn(async () => {
+      throw new Error(sentinel);
+    });
+    const stream = new ReadableStream<Uint8Array>({ pull, cancel }, { highWaterMark: 0 });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(stream, { headers: { 'content-length': '65537' } })),
+    );
+    expect(
+      (await probeProvider('deepseek', {}, { ...env, DEEPSEEK_API_KEY: sentinel })).outcome,
+    ).toBe('invalid-response');
+    expect(pull).not.toHaveBeenCalled();
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(stream.locked).toBe(false);
+  });
+
+  it('accepts a valid JSON stream at the exact byte cap with a split UTF-8 character', async () => {
+    const enc = new TextEncoder();
+    const prefix = JSON.stringify({ choices: [{ message: { content: 'ż' } }] });
+    const payload = enc.encode(prefix + ' '.repeat(65_536 - enc.encode(prefix).byteLength));
+    const split = payload.indexOf(0xc5) + 1;
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(payload.subarray(0, split));
+        controller.enqueue(payload.subarray(split));
+        controller.close();
+      },
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(stream)),
+    );
+    expect(
+      (await probeProvider('deepseek', {}, { ...env, DEEPSEEK_API_KEY: sentinel })).outcome,
+    ).toBe('generated');
+    expect(stream.locked).toBe(false);
+  });
+
+  it.each(['minimax', 'deepseek'])(
+    'cancels a stalled %s body after headers, even when cleanup never settles',
+    async (provider) => {
+      const requestCancel = new AbortController();
+      const cancel = vi.fn(() => new Promise<void>(() => {}));
+      const stream = new ReadableStream<Uint8Array>(
+        {
+          pull() {
+            requestCancel.abort(new Error(sentinel));
+          },
+          cancel,
+        },
+        { highWaterMark: 0 },
+      );
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async () => new Response(stream)),
+      );
+      const result = await probeProvider(
+        provider,
+        { signal: requestCancel.signal },
+        { ...env, [provider.toUpperCase() + '_API_KEY']: sentinel },
+      );
+      expect(result.outcome).toBe('cancelled');
+      expect(cancel).toHaveBeenCalledOnce();
+      expect(stream.locked).toBe(false);
+      expect(JSON.stringify([result, audit.mock.calls])).not.toContain(sentinel);
+    },
+  );
+
+  it.each(['minimax', 'deepseek'])(
+    'times out a stalled %s body after headers even if the synthetic fetch ignores the signal',
+    async (provider) => {
+      const cancel = vi.fn();
+      const stream = new ReadableStream<Uint8Array>({ cancel }, { highWaterMark: 0 });
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async () => new Response(stream)),
+      );
+      const result = await probeProvider(
+        provider,
+        { timeoutMs: 100 },
+        {
+          ...env,
+          [provider.toUpperCase() + '_API_KEY']: sentinel,
+        },
+      );
+      expect(result.outcome).toBe('timeout');
+      expect(cancel).toHaveBeenCalledOnce();
+      expect(stream.locked).toBe(false);
+    },
+  );
+
+  it('rejects repeated empty chunks rather than allowing a stalled microtask loop', async () => {
+    const cancel = vi.fn();
+    const stream = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          controller.enqueue(new Uint8Array(0));
+        },
+        cancel,
+      },
+      { highWaterMark: 0 },
+    );
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(stream)),
+    );
+    expect(
+      (await probeProvider('deepseek', {}, { ...env, DEEPSEEK_API_KEY: sentinel })).outcome,
+    ).toBe('invalid-response');
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(stream.locked).toBe(false);
+  });
+
   it('maps provider-specific failures for non-MiniMax adapters without leaking bodies', async () => {
-    vi.stubGlobal('fetch', vi.fn(async () => new Response(sentinel, { status: 401 })));
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(sentinel, { status: 401 })),
+    );
     const result = await probeProvider('deepseek', {}, { ...env, DEEPSEEK_API_KEY: sentinel });
     expect(result.outcome).toBe('unauthorized');
     expect(JSON.stringify([result, audit.mock.calls])).not.toContain(sentinel);
@@ -297,15 +459,9 @@ describe('provider.probe (remote)', () => {
       'https://example.invalid/path?token=1',
       'https://example.invalid/path#frag',
     ]) {
-      expect(
-        (
-          await probeProvider(
-            'minimax',
-            {},
-            { ...env, MINIMAX_BASE_URL: base },
-          )
-        ).outcome,
-      ).toBe('destination-denied');
+      expect((await probeProvider('minimax', {}, { ...env, MINIMAX_BASE_URL: base })).outcome).toBe(
+        'destination-denied',
+      );
     }
     expect(fetchMock).not.toHaveBeenCalled();
     expect(JSON.stringify(audit.mock.calls)).not.toContain(sentinel);
@@ -318,9 +474,9 @@ describe('provider.probe (remote)', () => {
         throw new TypeError('fetch failed', { cause: new Error('unexpected redirect') });
       }),
     );
-    expect((await probeProvider('deepseek', {}, { ...env, DEEPSEEK_API_KEY: sentinel })).outcome).toBe(
-      'destination-denied',
-    );
+    expect(
+      (await probeProvider('deepseek', {}, { ...env, DEEPSEEK_API_KEY: sentinel })).outcome,
+    ).toBe('destination-denied');
 
     vi.stubGlobal(
       'fetch',

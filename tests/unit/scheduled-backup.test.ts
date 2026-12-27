@@ -155,9 +155,11 @@ describe('scheduled backup loop (Phase 1.2 production sprint)', () => {
     });
     await handle.tickNow();
     const s = handle.state();
-    expect(s.totalSuccess).toBe(1);
+    expect(s.totalSuccess).toBe(0);
+    expect(s.totalFailures).toBe(1);
+    expect(s.lastSuccessAt).toBeUndefined();
     expect(s.lastDrillOk).toBe(false);
-    expect(s.lastDrillError).toMatch(/archive corrupt/);
+    expect(s.lastDrillError).toBe('Scheduled backup drill failed');
     expect(cleanFn).not.toHaveBeenCalled();
   });
 
@@ -174,7 +176,7 @@ describe('scheduled backup loop (Phase 1.2 production sprint)', () => {
     await handle.tickNow();
     const s = handle.state();
     expect(s.totalFailures).toBe(1);
-    expect(s.lastError).toMatch(/disk full/);
+    expect(s.lastError).toBe('Scheduled backup creation failed');
     expect(s.lastErrorAt).toBeTruthy();
   });
 

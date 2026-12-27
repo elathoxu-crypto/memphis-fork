@@ -109,6 +109,12 @@ import { getCognitiveMode, ensureIskra, ensureSoulManifest } from '../soul/manif
 import { loadSoulMemory } from '../soul/memory.js';
 
 export async function bootstrap(): Promise<void> {
+  if (process.env.MEMPHIS_CODE_CUTOVER_MODE?.trim()) {
+    throw new Error('Code-only cutover refused: TS service is not enrolled for no-DDL operation.');
+  }
+  const { getDataDir: admissionDataDir } = await import('../config/paths.js');
+  const { verifyWriterAdmission } = await import('../infra/runtime/writer-admission.js');
+  verifyWriterAdmission(admissionDataDir(), ['ts-service'], process.env);
   // Phase 2.3 production sprint: bump the boot-attempt counter BEFORE
   // any risky init. If we crash mid-init, the next process sees the
   // failure and may auto-revert a recent self-modify commit.
@@ -266,7 +272,9 @@ export async function bootstrap(): Promise<void> {
   } catch {
     // Migration machinery crashing on boot is non-fatal; operators can
     // run the migrator manually after investigating.
-    process.stderr.write('[memphis-bootstrap] chain auto-migration crashed: AUTO_MIGRATION_FAILED\n');
+    process.stderr.write(
+      '[memphis-bootstrap] chain auto-migration crashed: AUTO_MIGRATION_FAILED\n',
+    );
   }
 
   await runStartupSecurityGuards(process.env);
@@ -907,6 +915,11 @@ async function startChannelGateway(container?: {
     // ChatGatewayConfig docs in chat-types.ts for context).
     providerLabel: provider.name,
     modelLabel: provider.defaultModel(),
+    ...(container?.orchestration?.getOfflineFallbackProvider?.(provider.name)
+      ? {
+          offlineFallback: container.orchestration.getOfflineFallbackProvider(provider.name),
+        }
+      : {}),
     toolExecutor,
     conversationContext: container?.conversationContextService,
     sessions: container?.operatorChatSessionRepository

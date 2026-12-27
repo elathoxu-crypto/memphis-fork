@@ -6,6 +6,7 @@
  */
 
 import type { ConversationContextService } from './conversation-context-service.js';
+import type { OfflineFallbackCandidate } from './offline-local-fallback.js';
 import type { TokenUsage } from '../core/types.js';
 import type { RecallMode } from '../mcp/tools/recall.js';
 import type {
@@ -198,6 +199,7 @@ export type ChatGatewayConfig = {
    */
   providerLabel?: string;
   modelLabel?: string;
+  offlineFallback?: OfflineFallbackCandidate;
   systemPrompt?: string;
   toolExecutor?: ToolExecutor;
   loopLimits?: LoopLimits;

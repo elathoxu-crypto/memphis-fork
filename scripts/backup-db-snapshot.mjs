@@ -1,6 +1,7 @@
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   rmSync,
@@ -28,7 +29,7 @@ export const DATABASE_PLACEMENT_MANIFEST = '.memphis-db-placement.json';
  * archive path with a data-tree database of the same name.
  */
 export const RUNTIME_DB_PREFIX = 'runtime/';
-const DATABASES = ['memphis.db', 'dashboard.db'];
+const DATABASES = ['memphis.db', 'dashboard.db', 'case-index.sqlite'];
 
 function pathWithin(root, source) {
   const path = relative(root, source);
@@ -63,6 +64,7 @@ export async function snapshotDatabases({ memphisRoot, dataDir, databasePath }) 
       add(source, file);
     }
   }
+  add(join(root, 'state', 'provider-probe-quota.sqlite'), 'provider-probe-quota.sqlite');
   if (databasePath) {
     if (!existsSync(databasePath)) {
       result.errors.push(`Configured database does not exist: ${databasePath}`);
@@ -98,17 +100,28 @@ export async function snapshotDatabases({ memphisRoot, dataDir, databasePath }) 
     }
     destinations.add(archivePath);
     if (localPath) {
-      result.excludedPaths.push(localPath, `${localPath}-wal`, `${localPath}-shm`);
+      result.excludedPaths.push(
+        localPath,
+        `${localPath}-wal`,
+        `${localPath}-shm`,
+        `${localPath}-journal`,
+      );
     }
     // Written under the staging name, not the final path — see
     // databaseSnapshotTarArgs() for the measurement behind that. The runtime
     // database gets its own staging name so it cannot overwrite a data-tree
     // database that happens to share its basename.
-    const stagedPath = isRuntimeDatabase
+    let stagedPath = isRuntimeDatabase
       ? `${STAGED_PREFIX}runtime-${file}`
       : `${STAGED_PREFIX}${basename(archivePath)}`;
+    if (result.snapshotted.some((item) => item.stagedPath === stagedPath)) {
+      stagedPath = `${STAGED_PREFIX}${destinations.size}-${file}`;
+    }
     const target = join(snapshotDir, stagedPath);
     try {
+      if (!lstatSync(source).isFile() || existsSync(target)) {
+        throw new Error('Invalid SQLite source or duplicate snapshot target');
+      }
       mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
       const sourceDb = new Database(source, { readonly: true, fileMustExist: true });
       try {

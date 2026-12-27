@@ -223,19 +223,224 @@ export const errorTemplates = {
   },
 } as const;
 
-export function formatCliError(error: unknown, options: { verbose?: boolean } = {}): string {
-  const appError = toAppError(error);
-  const lines = [`[${appError.code}] ${appError.message}`];
+/** Only this operator-facing projection is exported to a CLI error stream. */
+export type CliErrorProjection = {
+  code: string;
+  message: string;
+  suggestion: string;
+  statusCode: number;
+};
 
-  if (appError.suggestion) {
-    lines.push(`Suggestion: ${appError.suggestion}`);
+const CLI_ERROR_COPY: Readonly<Record<ErrorCode, readonly [string, string]>> = {
+  VALIDATION_ERROR: [
+    'The request could not be validated.',
+    'Run `memphis help` and check the command arguments.',
+  ],
+  PROVIDER_UNAVAILABLE: [
+    'The provider is unavailable.',
+    'Run `memphis providers health` to check availability.',
+  ],
+  PROVIDER_TIMEOUT: [
+    'The provider request timed out.',
+    'Check provider health and retry when available.',
+  ],
+  PROVIDER_RATE_LIMIT: [
+    'The provider rate limit was reached.',
+    'Check provider usage limits before retrying.',
+  ],
+  OVERLOAD: ['The runtime is temporarily overloaded.', 'Wait briefly before retrying.'],
+  CONFIG_ERROR: [
+    'The runtime configuration could not be used.',
+    'Run `memphis doctor` and review the reported configuration fields.',
+  ],
+  INTERNAL_ERROR: [
+    'The operation failed; cause not verified.',
+    'Run `memphis help` or `memphis doctor`; report the error code without secrets.',
+  ],
+  MISSING_ENV: ['Required configuration is missing.', ERROR_SUGGESTIONS.missingEnv],
+  MISSING_OLLAMA: [
+    'The configured Ollama runtime is unavailable.',
+    ERROR_SUGGESTIONS.missingOllama,
+  ],
+  INVALID_API_KEY: ['The provider rejected the credential.', ERROR_SUGGESTIONS.invalidApiKey],
+  INVALID_PROVIDER: [
+    'The requested provider is unsupported.',
+    'Run `memphis providers list` to see configured providers.',
+  ],
+  NETWORK_ERROR: ['The provider network request failed.', ERROR_SUGGESTIONS.network],
+  PERMISSION_DENIED: [
+    'The operation was denied by policy or filesystem permissions.',
+    'Check the applicable operator authorization or filesystem permissions.',
+  ],
+  BRIDGE_UNAVAILABLE: [
+    'The configured bridge is unavailable.',
+    ERROR_SUGGESTIONS.bridgeUnavailable,
+  ],
+  BRIDGE_LOAD_FAILURE: [
+    'The configured bridge could not be loaded.',
+    ERROR_SUGGESTIONS.bridgeUnavailable,
+  ],
+  TRANSIENT_ERROR: [
+    'The operation encountered a temporary error.',
+    'Wait briefly before retrying.',
+  ],
+};
+
+// A handful of legacy CLI commands throw fixed, source-reviewed usage text.
+// This table preserves these concrete instructions without echoing any user,
+// provider, path, or argument values from the supplied error.
+const CLI_STATIC_INSTRUCTIONS = [
+  'Missing required --chain for chain export',
+  'Write mode blocked: pass --write --confirm-write to enable mutation',
+  'classify requires --state "text to classify"',
+  'classify requires --question "what to decide"',
+  'classify requires --criteria "key:description,key2:description2"',
+  'Vault data already exists. Restore its matching .env from a verified backup or use memphis vault pepper-rotate with the existing configuration.',
+  'Operator authentication failed.',
+  'Usage: memphis backup verify <file>',
+  'Usage: memphis backup restore <file> [--yes] [--pepper-restore <old>]',
+  'Usage: memphis backup export-credentials <dir> [--archive <file>]',
+  'Usage: memphis backup verify-credentials <dir>',
+] as const;
+
+// Preserve established, closed vault diagnostic codes without importing the
+// vault adapter into core or reading their dynamic exception text/key fields.
+const CLI_VAULT_COPY: Readonly<Record<string, string>> = {
+  VAULT_STATE_MISSING: 'Vault state not found.',
+  VAULT_STATE_UNREADABLE: 'Vault state cannot be read.',
+  VAULT_STATE_MALFORMED: 'Vault state is malformed.',
+  VAULT_STATE_UNSUPPORTED_VERSION: 'Unsupported vault state version.',
+  VAULT_PEPPER_REQUIRED: 'The existing vault pepper is required.',
+  VAULT_STATE_AUTH_FAILED: 'Failed to decrypt vault state.',
+  VAULT_STATE_READER_UNAVAILABLE: 'Vault state reader unavailable.',
+  VAULT_ENTRIES_UNREADABLE: 'Vault entries cannot be read.',
+  VAULT_ENTRIES_MALFORMED: 'Vault entries are malformed.',
+  VAULT_ENTRY_NOT_FOUND: 'Vault entry not found.',
+  VAULT_ENTRY_INTEGRITY_FAILED: 'Vault entry integrity verification failed.',
+  VAULT_ENTRY_AUTH_FAILED: 'Vault entry decryption failed.',
+  VAULT_ENTRY_INVALID_TEXT: 'Vault entry is not valid UTF-8.',
+  VAULT_ENTRY_READER_UNAVAILABLE: 'Vault entry reader unavailable.',
+  VAULT_ALREADY_INITIALIZED: 'Vault data already exists; initialization refused.',
+  VAULT_INITIALIZATION_FAILED: 'Vault initialization failed.',
+};
+
+/** Typed non-secret metadata for the existing vault re-initialization guard. */
+export class CliVaultReinitRefusedError extends Error {
+  constructor(readonly existingEntries: number) {
+    super('Vault re-initialization refused.');
+    this.name = 'CliVaultReinitRefusedError';
   }
+}
 
-  if (options.verbose && error instanceof Error && error.stack) {
-    lines.push(error.stack);
+function ownDataValue(value: object, key: string): unknown {
+  // Avoid arbitrary getters, toString and non-Error rejection values.
+  return Object.getOwnPropertyDescriptor(value, key)?.value;
+}
+
+export function projectCliError(error: unknown): CliErrorProjection {
+  const fallback: CliErrorProjection = {
+    code: 'INTERNAL_ERROR',
+    message: CLI_ERROR_COPY.INTERNAL_ERROR[0],
+    suggestion: CLI_ERROR_COPY.INTERNAL_ERROR[1],
+    statusCode: 500,
+  };
+  try {
+    if (!(error instanceof Error)) return fallback;
+    if (error instanceof CliVaultReinitRefusedError) {
+      const entries = ownDataValue(error, 'existingEntries');
+      const count =
+        typeof entries === 'number' && Number.isSafeInteger(entries) && entries > 0
+          ? `${entries} encrypted entries already exist. `
+          : 'Encrypted entries already exist. ';
+      return {
+        code: 'VAULT_REINIT_REFUSED',
+        message: `vault init: refusing to re-initialize — ${count}Existing keys may become unreadable.`,
+        suggestion:
+          'Retain a verified backup. Use `memphis vault add <key>` to add a secret. Do not pass --force-reinit unless intentionally accepting loss of access to the existing encrypted entries.',
+        statusCode: 500,
+      };
+    }
+    const name = ownDataValue(error, 'name');
+    const ownCode = ownDataValue(error, 'code');
+    const vaultCode =
+      name === 'VaultSecretUnavailableError' ? ownDataValue(error, 'errorCode') : ownCode;
+    if (
+      (name === 'VaultStateError' ||
+        name === 'VaultEntryError' ||
+        name === 'VaultSecretUnavailableError' ||
+        name === 'VaultAlreadyInitializedError' ||
+        name === 'VaultInitializationError') &&
+      typeof vaultCode === 'string' &&
+      Object.hasOwn(CLI_VAULT_COPY, vaultCode)
+    ) {
+      return {
+        code: vaultCode,
+        message: CLI_VAULT_COPY[vaultCode]!,
+        suggestion:
+          'Run `memphis doctor` and preserve existing encrypted vault data. Restore a verified matching backup if required.',
+        statusCode: 500,
+      };
+    }
+    const ownMessage = ownDataValue(error, 'message');
+    const message = typeof ownMessage === 'string' ? ownMessage : '';
+    const mapped =
+      error instanceof AppError
+        ? error
+        : toAppError(
+            Object.assign(new Error(message), {
+              ...(typeof ownCode === 'string' ? { code: ownCode } : {}),
+            }),
+          );
+    const mappedCode = ownDataValue(mapped, 'code');
+    const mappedStatus = ownDataValue(mapped, 'statusCode');
+    const code =
+      typeof mappedCode === 'string' && Object.hasOwn(CLI_ERROR_COPY, mappedCode)
+        ? (mappedCode as ErrorCode)
+        : 'INTERNAL_ERROR';
+    const statusCode =
+      typeof mappedStatus === 'number' &&
+      Number.isInteger(mappedStatus) &&
+      mappedStatus >= 400 &&
+      mappedStatus <= 599
+        ? mappedStatus
+        : 500;
+    const staticInstruction = CLI_STATIC_INSTRUCTIONS.find(
+      (instruction) => instruction === message,
+    );
+    // Legacy dynamic validation is recognized but deliberately reconstructed
+    // without the supplied command name, option count, or input text.
+    const usageInstruction = message.startsWith('Unknown command:')
+      ? 'Unknown command. Run `memphis help` for the full command list.'
+      : message.startsWith('classify requires at least two criteria options; got ')
+        ? 'classify requires at least two criteria options'
+        : message.startsWith('classify supports at most 10 options, got ')
+          ? 'classify supports at most 10 options'
+          : undefined;
+    return {
+      code,
+      statusCode,
+      message: staticInstruction ?? usageInstruction ?? CLI_ERROR_COPY[code][0],
+      suggestion: CLI_ERROR_COPY[code][1],
+    };
+  } catch {
+    return fallback;
   }
+}
 
+export function formatCliErrorProjection(
+  projected: CliErrorProjection,
+  options: { verbose?: boolean } = {},
+): string {
+  const lines = [`[${projected.code}] ${projected.message}`, `Suggestion: ${projected.suggestion}`];
+  if (options.verbose)
+    lines.push(
+      'Diagnostic detail: Raw exceptions and stacks are omitted to protect sensitive information.',
+    );
   return lines.join('\n');
+}
+
+export function formatCliError(error: unknown, options: { verbose?: boolean } = {}): string {
+  return formatCliErrorProjection(projectCliError(error), options);
 }
 
 export function toAppError(error: unknown): AppError {

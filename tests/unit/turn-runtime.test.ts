@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
   ESTIMATED_CHARS_PER_TOKEN,
@@ -57,6 +57,7 @@ vi.mock('../../src/gateway/url-extract.js', () => ({
 }));
 
 describe('turn runtime', () => {
+  afterEach(() => vi.unstubAllEnvs());
   beforeEach(() => {
     vi.clearAllMocks();
     runAgentLoop.mockImplementation(async () => ({
@@ -87,6 +88,7 @@ describe('turn runtime', () => {
   });
 
   it('sends the reply early but waits for post-response persistence before resolving', async () => {
+    vi.stubEnv('OLLAMA_NUM_CTX', '8192');
     let resolvePostlude: ((value: { ok: true }) => void) | undefined;
     runPostResponseCognitivePass.mockImplementation(
       () =>
@@ -148,6 +150,7 @@ describe('turn runtime', () => {
       expect.objectContaining({ rawEnv: expect.any(Object) }),
     );
     expect(runCall.systemPrompt).toContain('[chain_hits]');
+    expect(runCall.systemPrompt.match(/\[chain_hits\]/g)).toHaveLength(1);
     expect(runCall.systemPrompt).toContain('<runtime_route>');
     expect(runCall.systemPrompt).toContain('Provider selected for this turn: ollama.');
     expect(runCall.systemPrompt).toContain('Model selected for this turn: qwen2.5-coder:3b.');
@@ -689,6 +692,7 @@ describe('turn runtime', () => {
   });
 
   it('injects session-memory overlays and refreshes conversation context after persistence', async () => {
+    vi.stubEnv('OLLAMA_NUM_CTX', '8192');
     const { runTurnRuntime } = await import('../../src/gateway/turn-runtime.js');
 
     const conversationContext = {
@@ -1055,5 +1059,451 @@ describe('account context window trims real history', () => {
     const totalChars = (list: unknown[]) =>
       list.reduce((sum, m) => sum + String((m as { content?: string }).content ?? '').length, 0);
     expect(totalChars(afterGuard.messages)).toBeLessThan(totalChars(beforeGuard.messages));
+  });
+});
+
+describe('context preflight preserves the active exchange', () => {
+  beforeEach(() => {
+    resetTurnTelemetryForTests();
+    runAgentLoop.mockReset();
+    runAgentLoop.mockImplementation(async (call: { messages: unknown[] }) => ({
+      reply: 'answer',
+      messages: [
+        ...(call.messages as Array<Record<string, unknown>>),
+        { role: 'assistant', content: 'answer' },
+      ],
+      usage: { inputTokens: 32, outputTokens: 14, totalTokens: 46 },
+    }));
+  });
+
+  const base = {
+    llm: { complete: vi.fn() },
+    providerLabel: 'openai',
+    model: 'astra-gtp6-max',
+    systemPrompt: 'Use only actual evidence.',
+    cognitiveRuntimeEnabled: false,
+    surface: 'cli.chat',
+    effectiveContextWindow: 20_000,
+  };
+
+  it('counts large schemas before trimming whole historical turns', async () => {
+    const { runTurnRuntime } = await import('../../src/gateway/turn-runtime.js');
+    const history = [
+      { role: 'user' as const, content: 'old request ' + 'x'.repeat(14_000) },
+      {
+        role: 'assistant' as const,
+        content: 'old call',
+        tool_calls: [{ id: 'old-call', name: 'memphis_recall', arguments: {} }],
+      },
+      { role: 'tool' as const, tool_call_id: 'old-call', content: 'x'.repeat(14_000) },
+      { role: 'assistant' as const, content: 'old answer' },
+    ];
+    const input = 'Keep this current instruction exactly.';
+    await runTurnRuntime({ ...base, messages: history, input });
+    expect(runAgentLoop.mock.calls[0]?.[0].messages).toHaveLength(5);
+
+    runAgentLoop.mockClear();
+    const result = await runTurnRuntime({
+      ...base,
+      messages: history,
+      input,
+      tools: [
+        {
+          name: 'memphis_recall',
+          description: 'fixture schema ' + 'x'.repeat(27_000),
+          inputSchema: { type: 'object' },
+        },
+      ],
+    });
+    const guarded = runAgentLoop.mock.calls[0]?.[0];
+    expect(guarded.messages).toHaveLength(1);
+    expect(guarded.messages[0]).toMatchObject({
+      role: 'user',
+      content: expect.stringContaining(input),
+    });
+    expect(result.telemetry.estimatedPromptTokens).toBeGreaterThan(8_000);
+    expect(result.messages.slice(0, 4)).toEqual(history);
+    expect(history).toHaveLength(4);
+  });
+
+  it('keeps the active user and call/result pair, shortening only bulky tool content', async () => {
+    const { runTurnRuntime } = await import('../../src/gateway/turn-runtime.js');
+    const active = 'Complete this exact active user instruction.';
+    const messages = [
+      { role: 'user' as const, content: 'previous user' },
+      { role: 'assistant' as const, content: 'previous assistant' },
+      { role: 'user' as const, content: active },
+      {
+        role: 'assistant' as const,
+        content: '',
+        tool_calls: [
+          { id: 'current-call', name: 'memphis_recall', arguments: { query: 'fixture' } },
+        ],
+      },
+      {
+        role: 'tool' as const,
+        tool_call_id: 'current-call',
+        content:
+          '[tool_result source="memphis_recall"]\n' + 'x'.repeat(70_000) + '\n[/tool_result]',
+      },
+    ];
+    const result = await runTurnRuntime({ ...base, messages });
+    const guarded = runAgentLoop.mock.calls[0]?.[0].messages;
+    expect(guarded).toHaveLength(3);
+    expect(guarded[0]).toEqual({ role: 'user', content: active });
+    expect(guarded[1]).toEqual(messages[3]);
+    expect(guarded[2]).toMatchObject({
+      role: 'tool',
+      tool_call_id: 'current-call',
+      content: expect.stringContaining('[context trimmed:'),
+    });
+    expect(guarded[2].content).toMatch(/^\[tool_result source="memphis_recall"\]\n/);
+    expect(guarded[2].content).toMatch(/\n\[\/tool_result\]$/);
+    expect(messages[4].content).toContain('x'.repeat(70_000));
+    expect(result.messages.slice(0, messages.length)).toEqual(messages);
+  });
+
+  it('refuses oversized active instructions instead of silently truncating them', async () => {
+    const { runTurnRuntime } = await import('../../src/gateway/turn-runtime.js');
+    await expect(
+      runTurnRuntime({
+        ...base,
+        input: 'important instruction ' + 'x'.repeat(80_000),
+      }),
+    ).rejects.toMatchObject({ code: 'VALIDATION_ERROR', retriable: false });
+    expect(runAgentLoop).not.toHaveBeenCalled();
+  });
+
+  it('checks outgoing provider requests after tool results and carries observed window forward', async () => {
+    const { runTurnRuntime } = await import('../../src/gateway/turn-runtime.js');
+    const active = 'Keep the original instruction.';
+    const complete = vi
+      .fn<import('../../src/gateway/chat-types.js').LlmClient['complete']>()
+      .mockResolvedValue({
+        content: 'fixture result',
+        effectiveContextWindow: 6_000,
+        usage: { inputTokens: 32, outputTokens: 14, totalTokens: 46 },
+      });
+    runAgentLoop.mockImplementationOnce(
+      async (call: {
+        systemPrompt: string;
+        messages: import('../../src/providers/index.js').ChatMessage[];
+        llm: import('../../src/gateway/chat-types.js').LlmClient;
+      }) => {
+        await call.llm.complete({ system: call.systemPrompt, messages: call.messages });
+        const messages: import('../../src/providers/index.js').ChatMessage[] = [
+          ...call.messages,
+          {
+            role: 'assistant',
+            content: '',
+            tool_calls: [{ id: 'fresh-call', name: 'memphis_recall', arguments: {} }],
+          },
+          { role: 'tool', tool_call_id: 'fresh-call', content: 'x'.repeat(50_000) },
+        ];
+        await call.llm.complete({ system: call.systemPrompt, messages, maxTokens: 2_500 });
+        // Tool output in the loop's original transcript must remain intact.
+        expect(messages.at(-1)?.content).toHaveLength(50_000);
+        return {
+          reply: 'answer',
+          messages: [...messages, { role: 'assistant', content: 'answer' }],
+          usage: { inputTokens: 32, outputTokens: 14, totalTokens: 46 },
+        };
+      },
+    );
+    const result = await runTurnRuntime({ ...base, llm: { complete }, input: active });
+    expect(complete).toHaveBeenCalledTimes(2);
+    const second = complete.mock.calls[1]?.[0] as unknown as {
+      messages: Array<{ role: string; content: string; tool_call_id?: string }>;
+      maxTokens?: number;
+      system?: string;
+    };
+    expect(second.system).toContain('Effective context limit: 6000 tokens');
+    expect(second.system).not.toContain('Effective context limit: 20000 tokens');
+    expect(second.maxTokens).toBe(2_500);
+    expect(second.messages[0].content).toContain(active);
+    expect(second.messages[2]).toMatchObject({
+      tool_call_id: 'fresh-call',
+      content: expect.stringContaining('[context trimmed:'),
+    });
+    expect(second.messages[2].content.length).toBeLessThan(9_000);
+    expect(result.telemetry.effectiveContextWindow).toBe(6_000);
+    expect(result.telemetry.contextWindowTokens).toBe(6_000);
+  });
+
+  it('limits unknown provider serialization without inventing account metadata', async () => {
+    const { runTurnRuntime } = await import('../../src/gateway/turn-runtime.js');
+    const options = {
+      ...base,
+      providerLabel: 'fixture-unknown',
+      model: 'fixture',
+      effectiveContextWindow: undefined,
+    };
+    const result = await runTurnRuntime({ ...options, input: 'short request' });
+    expect(result.telemetry.contextWindowTokens).toBeUndefined();
+    expect(result.telemetry.effectiveContextWindow).toBeUndefined();
+    runAgentLoop.mockClear();
+    await expect(runTurnRuntime({ ...options, input: 'x'.repeat(120_000) })).rejects.toMatchObject({
+      code: 'VALIDATION_ERROR',
+    });
+    expect(runAgentLoop).not.toHaveBeenCalled();
+  });
+
+  it('bounds heuristic-only Ollama compatibility and never widens the observed window', async () => {
+    const { runTurnRuntime } = await import('../../src/gateway/turn-runtime.js');
+    const options = {
+      ...base,
+      providerLabel: 'ollama',
+      model: 'fixture-model',
+      effectiveContextWindow: undefined,
+      systemPrompt: 'mandatory fixture ' + 'x'.repeat(28_000),
+      input: 'short current instruction',
+    };
+    await runTurnRuntime(options);
+    expect(runAgentLoop).toHaveBeenCalledOnce();
+    runAgentLoop.mockClear();
+    await expect(
+      runTurnRuntime({
+        ...options,
+        effectiveContextWindow: 8_192,
+      }),
+    ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' });
+    await expect(
+      runTurnRuntime({
+        ...options,
+        systemPrompt: 'mandatory fixture ' + 'x'.repeat(120_000),
+      }),
+    ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' });
+    expect(runAgentLoop).not.toHaveBeenCalled();
+  });
+});
+
+describe('OpenAI safe local offline failover', () => {
+  beforeEach(() => {
+    runAgentLoop.mockReset();
+    resetTurnTelemetryForTests();
+    runAgentLoop.mockImplementation(
+      async (call: {
+        systemPrompt: string;
+        messages: import('../../src/providers/index.js').ChatMessage[];
+        llm: import('../../src/gateway/chat-types.js').LlmClient;
+        toolExecutor?: import('../../src/gateway/chat-types.js').ToolExecutor;
+      }) => {
+        const response = await call.llm.complete({
+          system: call.systemPrompt,
+          messages: call.messages,
+          tools: call.toolExecutor?.listTools(),
+          maxTokens: 4096,
+        });
+        return {
+          reply: response.content,
+          messages: [...call.messages, { role: 'assistant', content: response.content }],
+          usage: { inputTokens: 20, outputTokens: 10, totalTokens: 30 },
+        };
+      },
+    );
+  });
+  const rawEnv = {
+    OLLAMA_URL: 'http://127.0.0.1:11434',
+    OLLAMA_NUM_CTX: '4096',
+    MEMPHIS_PROVIDER_AUTO_FAILOVER: '1',
+    MEMPHIS_BASAL_PROMPT_ENABLED: '0',
+  };
+  function localProvider(
+    chat = vi
+      .fn<import('../../src/providers/runtime.js').RuntimeProvider['chat']>()
+      .mockResolvedValue({
+        content: 'local answer',
+        model: 'qwen2.5:1.5b-instruct',
+        provider: 'ollama',
+      }),
+  ) {
+    return {
+      name: 'ollama' as const,
+      chat,
+      isLocalEndpoint: () => true,
+      defaultModel: () => 'qwen2.5:1.5b-instruct',
+      isConfigured: () => true,
+      isAvailable: async () => true,
+      listModels: async () => ['qwen2.5:1.5b-instruct'],
+      healthCheck: async () => ({ name: 'ollama' as const, ok: true }),
+      generate: vi.fn(),
+    };
+  }
+  const base = {
+    providerLabel: 'openai',
+    model: 'gpt-6-luna',
+    systemPrompt: 'Use Polish. Do not invent actions.',
+    surface: 'cli.chat',
+    cognitiveRuntimeEnabled: false,
+    rawEnv,
+  };
+  const safeError = async () => {
+    const { CodexProviderError } = await import('../../src/providers/openai-codex/client.js');
+    return new CodexProviderError('CODEX_NETWORK_UNAVAILABLE_BEFORE_RESULT', true);
+  };
+
+  it('switches exactly once to the configured local model, preserves the active instruction and never gives it tools', async () => {
+    const { runTurnRuntime } = await import('../../src/gateway/turn-runtime.js');
+    const complete = vi.fn().mockRejectedValue(await safeError());
+    const local = localProvider();
+    const execute = vi.fn();
+    const persistSession = vi.fn(async () => undefined);
+    const result = await runTurnRuntime({
+      ...base,
+      llm: { complete },
+      input: 'remember the exact task',
+      offlineFallback: { provider: local, tier: 2 },
+      toolExecutor: {
+        listTools: () => [
+          { name: 'memphis_recall', description: 'fixture', inputSchema: { type: 'object' } },
+        ],
+        execute,
+      },
+      persistSession,
+    });
+    expect(complete).toHaveBeenCalledOnce();
+    expect(local.chat).toHaveBeenCalledOnce();
+    expect(local.chat).toHaveBeenCalledWith(
+      expect.arrayContaining([
+        expect.objectContaining({
+          role: 'user',
+          content: expect.stringContaining('remember the exact task'),
+        }),
+      ]),
+      expect.objectContaining({
+        maxTokens: 256,
+        tools: undefined,
+        systemPrompt: expect.stringContaining('Use Polish. Do not invent actions.'),
+      }),
+    );
+    expect(local.chat.mock.calls[0]?.[1]).toMatchObject({
+      systemPrompt: expect.stringContaining('No tools, filesystem, network'),
+    });
+    expect(execute).not.toHaveBeenCalled();
+    expect(result.provider).toBe('ollama');
+    expect(result.model).toBe('qwen2.5:1.5b-instruct');
+    expect(result.degradation).toMatchObject({
+      degraded: true,
+      originalProvider: 'openai',
+      actualProvider: 'ollama',
+      reason: 'transport-unavailable',
+    });
+    expect(result.output).toContain('Tryb lokalny');
+    expect(result.telemetry.degraded).toBe(true);
+    expect(result.telemetry.degradationReason).toBe('transport-unavailable');
+    expect(persistSession).toHaveBeenCalledTimes(1);
+    expect(persistSession).toHaveBeenCalledWith(
+      expect.objectContaining({ provider: 'ollama', model: 'qwen2.5:1.5b-instruct' }),
+    );
+  });
+
+  it('never retries generic, credit-midstream, timeout, or cancellation errors', async () => {
+    const { runTurnRuntime } = await import('../../src/gateway/turn-runtime.js');
+    const { CodexProviderError } = await import('../../src/providers/openai-codex/client.js');
+    for (const code of [
+      'CODEX_TURN_FAILED',
+      'CODEX_NO_CREDITS',
+      'CODEX_TIMEOUT',
+      'CODEX_CANCELLED',
+    ] as const) {
+      const complete = vi.fn().mockRejectedValue(new CodexProviderError(code));
+      const local = localProvider();
+      await expect(
+        runTurnRuntime({
+          ...base,
+          llm: { complete },
+          input: 'new task',
+          offlineFallback: { provider: local, tier: 2 },
+        }),
+      ).rejects.toMatchObject({ code });
+      expect(complete).toHaveBeenCalledOnce();
+      expect(local.chat).not.toHaveBeenCalled();
+    }
+  });
+
+  it('never retries after a previous model completion within the current turn', async () => {
+    const { runTurnRuntime } = await import('../../src/gateway/turn-runtime.js');
+    const complete = vi
+      .fn()
+      .mockResolvedValueOnce({ content: 'partial model result' })
+      .mockRejectedValueOnce(await safeError());
+    const local = localProvider();
+    runAgentLoop.mockImplementationOnce(
+      async (call: {
+        systemPrompt: string;
+        messages: import('../../src/providers/index.js').ChatMessage[];
+        llm: import('../../src/gateway/chat-types.js').LlmClient;
+      }) => {
+        await call.llm.complete({ system: call.systemPrompt, messages: call.messages });
+        await call.llm.complete({ system: call.systemPrompt, messages: call.messages });
+        throw new Error('should not finish');
+      },
+    );
+    await expect(
+      runTurnRuntime({
+        ...base,
+        llm: { complete },
+        input: 'new task',
+        offlineFallback: { provider: local, tier: 2 },
+      }),
+    ).rejects.toMatchObject({ code: 'CODEX_NETWORK_UNAVAILABLE_BEFORE_RESULT' });
+    expect(complete).toHaveBeenCalledTimes(2);
+    expect(local.chat).not.toHaveBeenCalled();
+  });
+
+  it('does not replay an existing active tool continuation or use a nonloopback URI', async () => {
+    const { runTurnRuntime } = await import('../../src/gateway/turn-runtime.js');
+    const local = localProvider();
+    const complete = vi.fn().mockRejectedValue(await safeError());
+    await expect(
+      runTurnRuntime({
+        ...base,
+        llm: { complete },
+        offlineFallback: { provider: local, tier: 2 },
+        messages: [
+          { role: 'user', content: 'active request' },
+          {
+            role: 'assistant',
+            content: '',
+            tool_calls: [{ id: 'tool', name: 'lookup', arguments: {} }],
+          },
+          { role: 'tool', tool_call_id: 'tool', content: 'already executed' },
+        ],
+      }),
+    ).rejects.toMatchObject({ code: 'CODEX_NETWORK_UNAVAILABLE_BEFORE_RESULT' });
+    await expect(
+      runTurnRuntime({
+        ...base,
+        rawEnv: { ...rawEnv, OLLAMA_URL: 'http://example.invalid:11434' },
+        llm: { complete },
+        input: 'fresh task',
+        offlineFallback: { provider: local, tier: 2 },
+      }),
+    ).rejects.toMatchObject({ code: 'CODEX_NETWORK_UNAVAILABLE_BEFORE_RESULT' });
+    expect(local.chat).not.toHaveBeenCalled();
+  });
+
+  it('does not execute hallucinated local tool calls', async () => {
+    const { runTurnRuntime } = await import('../../src/gateway/turn-runtime.js');
+    const local = localProvider(
+      vi.fn<import('../../src/providers/runtime.js').RuntimeProvider['chat']>().mockResolvedValue({
+        content: '',
+        model: 'qwen2.5:1.5b-instruct',
+        provider: 'ollama',
+        tool_calls: [{ id: 'invented', name: 'memphis_recall', arguments: {} }],
+      }),
+    );
+    const execute = vi.fn();
+    await expect(
+      runTurnRuntime({
+        ...base,
+        llm: { complete: vi.fn().mockRejectedValue(await safeError()) },
+        input: 'task',
+        offlineFallback: { provider: local, tier: 2 },
+        toolExecutor: { listTools: () => [], execute },
+      }),
+    ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' });
+    expect(local.chat).toHaveBeenCalledOnce();
+    expect(execute).not.toHaveBeenCalled();
   });
 });

@@ -124,7 +124,7 @@ export function buildOperatorGuide(rawEnv: NodeJS.ProcessEnv = process.env): Ope
           'Cross-surface presence: /status on any surface lists every active TUI/Telegram/HTTP session and when it last acted.',
           'On-the-fly config: /config show|set|reload on Telegram, TUI, and HTTP — hot fields swap immediately, cold fields return 409 (restart required), secret fields require tier 3.',
           'MCP parity: memphis_presence, memphis_config_show, memphis_config_reload mirror the TUI host capabilities for any MCP-speaking client (Claude Code, etc.).',
-          'Disaster recovery: memphis backup restore <file> --pepper-restore <old-pepper> rewrites the destination .env so cross-host vault recovery just works. Drill it with `npm run drill:backup-restore`.',
+          'Disaster recovery: memphis backup restore <file> --into <fresh-directory> verifies and extracts an isolated generation; it never replaces live data, DATABASE_URL or dotenv. In-place restore and legacy rollback are disabled until transactional recovery is implemented. Credential recovery is separate; an isolated export is not a live cutover.',
           'Voice: /voice on|off|status on Telegram. Daily TTS quota via MEMPHIS_TTS_DAILY_CHAT_LIMIT (default 100 utterances/chat/day; 0 disables). Quota notice fires once when reached.',
           'Alerts: MEMPHIS_ALERT_SLACK_WEBHOOK and MEMPHIS_ALERT_WEBHOOK_URL fan out alongside PagerDuty/OpsGenie. Grafana dashboard at docs/observability/grafana-memphis.json.',
           'Cognitive frames: mode A automatically captures recent turn frames into a 128-entry ring buffer (MEMPHIS_FRAME_BUFFER_SIZE) and feeds the trailing five into the next system prompt.',

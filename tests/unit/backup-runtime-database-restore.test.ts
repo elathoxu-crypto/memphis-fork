@@ -21,6 +21,7 @@ import {
   resolveRuntimeDatabasePath,
   restoreBackup,
 } from '../../src/infra/cli/commands/backup.js';
+import { writeBackupChain } from '../helpers/backup-chain.js';
 
 vi.mock('../../src/infra/auth/operator-gate.js', () => ({
   requireOperatorAuth: vi.fn(async () => true),
@@ -55,7 +56,7 @@ function tempDir(prefix: string): string {
  * recovery procedure broke their backups.
  */
 describe('the runtime database survives a backup/restore round trip', () => {
-  it('restores the database where the runtime reads it, not into the data tree', async () => {
+  it('recovers the runtime database into explicit isolated placement, never live DATABASE_URL', async () => {
     const dataDir = tempDir('memphis-runtime-db-data-');
     const installRoot = tempDir('memphis-runtime-db-root-');
     const runtimeDbPath = join(installRoot, 'data', 'memphis.db');
@@ -82,11 +83,11 @@ describe('the runtime database survives a backup/restore round trip', () => {
     expect(entries.some((entry) => entry.includes('runtime-memphis.db'))).toBe(true);
 
     // Restore into a fresh data directory, as a recovery would.
-    const restoredRoot = tempDir('memphis-runtime-db-restored-');
-    await restoreBackup({
+    const target = join(tempDir('memphis-runtime-db-restored-'), 'fresh');
+    const recovery = await restoreBackup({
       file: created.backupPath,
-      memphisRoot: restoredRoot,
-      backupRoot: join(restoredRoot, 'backups'),
+      into: target,
+      backupRoot: join(dataDir, 'backups'),
       confirm: true,
       showProgress: false,
     });
@@ -94,7 +95,7 @@ describe('the runtime database survives a backup/restore round trip', () => {
     // The database is where the runtime reads it — so the restored data is
     // actually the data the runtime will use.
     expect(resolveRuntimeDatabasePath()).toBe(runtimeDbPath);
-    const restored = new Database(runtimeDbPath, { readonly: true });
+    const restored = new Database(recovery.runtimeDatabasePath!, { readonly: true });
     try {
       expect(restored.prepare('SELECT body FROM messages').all()).toEqual([
         { body: 'operator history' },
@@ -105,7 +106,8 @@ describe('the runtime database survives a backup/restore round trip', () => {
     }
 
     // And NOT in the data directory, where the runtime never looks.
-    expect(existsSync(join(restoredRoot, 'memphis.db'))).toBe(false);
+    expect(recovery.runtimeDatabasePath).toBe(join(recovery.restoredPath, 'runtime', 'memphis.db'));
+    expect(existsSync(join(recovery.restoredPath, 'memphis.db'))).toBe(false);
   });
 
   it('a restore does not break the next backup', async () => {
@@ -130,11 +132,11 @@ describe('the runtime database survives a backup/restore round trip', () => {
       showProgress: false,
     });
 
-    const restoredRoot = tempDir('memphis-runtime-db-cycle-restored-');
-    await restoreBackup({
+    const target = join(tempDir('memphis-runtime-db-cycle-restored-'), 'fresh');
+    const recovered = await restoreBackup({
       file: first.backupPath,
-      memphisRoot: restoredRoot,
-      backupRoot: join(restoredRoot, 'backups'),
+      into: target,
+      backupRoot: join(dataDir, 'backups'),
       confirm: true,
       showProgress: false,
     });
@@ -142,10 +144,9 @@ describe('the runtime database survives a backup/restore round trip', () => {
     // The second backup runs against the restored tree. Before the fix it
     // failed with "Multiple databases would overwrite archive entry".
     const second = await createBackup({
-      memphisRoot: restoredRoot,
-      dataDir: join(installRoot, 'data'),
-      databasePath: runtimeDbPath,
-      backupRoot: join(restoredRoot, 'backups'),
+      memphisRoot: recovered.restoredPath,
+      databasePath: recovered.runtimeDatabasePath!,
+      backupRoot: join(recovered.restoredPath, 'backups'),
       showProgress: false,
     });
     expect(second.dbSnapshot.ok).toBe(true);
@@ -159,7 +160,7 @@ describe('the runtime database survives a backup/restore round trip', () => {
     // contract with archives already on disk.
     const dataDir = tempDir('memphis-v1-archive-');
     mkdirSync(join(dataDir, 'chains'), { recursive: true });
-    writeFileSync(join(dataDir, 'chains', 'journal-000001.json'), '{"fixture":true}');
+    writeBackupChain(dataDir);
     const db = new Database(join(dataDir, 'case-index.sqlite'));
     db.exec('CREATE TABLE entries (id INTEGER)');
     db.close();
@@ -169,6 +170,7 @@ describe('the runtime database survives a backup/restore round trip', () => {
       join(dataDir, 'case-index.sqlite'),
       join(dataDir, '.memphis-db-snapshot-case-index.sqlite'),
     );
+    rmSync(join(dataDir, 'case-index.sqlite'));
 
     // The archive lives OUTSIDE the tree it archives: writing it into the
     // directory tar is reading makes tar exit 1 with "file changed as we
@@ -189,16 +191,16 @@ describe('the runtime database survives a backup/restore round trip', () => {
       `${createHash('sha256').update(readFileSync(archive)).digest('hex')}  v1.tar.gz\n`,
     );
 
-    const restoredRoot = tempDir('memphis-v1-restored-');
-    await restoreBackup({
+    const target = join(tempDir('memphis-v1-restored-'), 'fresh');
+    const recovery = await restoreBackup({
       file: archive,
-      memphisRoot: restoredRoot,
-      backupRoot: join(restoredRoot, 'backups'),
+      into: target,
+      backupRoot: join(dataDir, 'backups'),
       confirm: true,
       showProgress: false,
     });
     // The data-directory database landed inside the data directory.
-    expect(existsSync(join(restoredRoot, 'case-index.sqlite'))).toBe(true);
+    expect(existsSync(join(recovery.restoredPath, 'case-index.sqlite'))).toBe(true);
   });
 });
 

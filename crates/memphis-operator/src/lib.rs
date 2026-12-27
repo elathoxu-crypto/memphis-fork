@@ -3,6 +3,7 @@ mod chat;
 mod chat_basal;
 mod chat_basal_prompt;
 mod chat_context_guard;
+mod chat_cutover;
 mod chat_guards;
 mod chat_memory;
 mod chat_operations;
@@ -24,11 +25,16 @@ mod provider_budget;
 mod runtime;
 mod telemetry;
 mod text_truncation;
+mod writer_admission;
 mod think_stripper;
 
 pub use chat::{ChatExchange, ChatSessionView, ChatTranscriptEntry, JournalWriteResult};
 pub use chat_basal_prompt::BasalPromptClassification;
+pub use chat_cutover::{activation_health as conversation_cutover_health,
+    recovery_review as conversation_cutover_recovery_review,
+    acknowledge_unknown as conversation_cutover_acknowledge_unknown};
 pub use config::OperatorConfig;
+pub use writer_admission::verify_writer_admission;
 pub use provider::{
     normalize_minimax_reasoning_effort, ChatMessage, ChatRequestOptions, ChatStreamEvent,
     ChatToolCall, ChatToolDefinition, ModelCapabilitySummary, ProviderStatus, StreamReadStats, TokenUsageSummary,

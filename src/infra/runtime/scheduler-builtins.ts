@@ -189,26 +189,27 @@ async function runtimeWatch(rawEnv: NodeJS.ProcessEnv): Promise<BuiltinJobResult
   };
 }
 
-async function scheduledBackup(rawEnv: NodeJS.ProcessEnv): Promise<BuiltinJobResult> {
-  const backupEnv = { ...rawEnv };
-  delete backupEnv.MEMPHIS_BACKUP_INTERVAL_MS;
-  const handle = startScheduledBackupLoop({ rawEnv: backupEnv, schedule: 'cron' });
+async function scheduledBackup(
+  rawEnv: NodeJS.ProcessEnv,
+  scheduledFor?: string,
+): Promise<BuiltinJobResult> {
+  const handle = startScheduledBackupLoop({ rawEnv, schedule: 'cron' });
   // Always run drill after cron-based backup (forceDrill bypasses every-N gating).
   // Per postmortem 2026-09-22 A2 — drill should fire every backup so we know
   // restore path works daily, not weekly by luck.
-  const state = await handle.tickNow({ forceDrill: true });
-  handle.stop();
+  const state = await handle.tickNow({ forceDrill: true, scheduledFor }).finally(handle.stop);
   const failure =
     state.lastError ??
-    (state.lastDrillOk === false ? (state.lastDrillError ?? 'Backup drill failed') : undefined);
+    (state.lastDrillOk !== true ? (state.lastDrillError ?? 'Backup drill failed') : undefined) ??
+    (scheduledFor && state.lastScheduledStatus !== 'success'
+      ? 'Scheduled backup failed'
+      : undefined);
   if (failure) {
     return { success: false, output: failure, error: failure };
   }
   return {
     success: true,
-    output: `Backup created: ${state.lastSuccessFile ?? 'unknown'}; drill=${
-      state.lastDrillOk === undefined ? 'not-attempted' : state.lastDrillOk ? 'pass' : 'fail'
-    }${state.lastDrillError ? ` (${state.lastDrillError})` : ''}`,
+    output: `Backup created: ${state.lastSuccessFile ?? 'unknown'}; drill=pass; credentials=not-included`,
   };
 }
 
@@ -308,12 +309,13 @@ async function attachmentRetention(rawEnv: NodeJS.ProcessEnv): Promise<BuiltinJo
 export async function executeBuiltinSchedulerJob(
   job: BuiltinSchedulerJob,
   rawEnv: NodeJS.ProcessEnv = process.env,
+  options: { scheduledFor?: string } = {},
 ): Promise<BuiltinJobResult> {
   switch (job) {
     case 'runtime-watch':
       return runtimeWatch(rawEnv);
     case 'scheduled-backup':
-      return scheduledBackup(rawEnv);
+      return scheduledBackup(rawEnv, options.scheduledFor);
     case 'doctor-diagnose':
       return doctorDiagnose();
     case 'operator-briefing':

@@ -129,6 +129,8 @@ fn codex_home_dir(config: &OperatorConfig) -> Option<PathBuf> {
 /// Catalog read for a known Codex home. Every caller goes through this one
 /// function, so the model list and the context window can never disagree.
 fn read_account_model_catalog_at(codex_home: &Path) -> Option<Vec<CodexAccountModel>> {
+    // Another originator-specific cache can have a different identity and
+    // effective account grant. Do not silently substitute it.
     let path = codex_home.join("models_cache.json");
     let metadata = std::fs::metadata(&path).ok()?;
     let size = metadata.len();
@@ -159,16 +161,22 @@ fn read_account_model_catalog_at(codex_home: &Path) -> Option<Vec<CodexAccountMo
             }
             let pool = record
                 .get("context_window")
-                .and_then(Value::as_u64)
-                .filter(|pool| *pool > 0);
-            let share = record
-                .get("effective_context_window_percent")
                 .and_then(Value::as_f64)
-                .filter(|percent| percent.is_finite() && *percent > 0.0)
-                .map(|percent| percent / 100.0)
-                .unwrap_or(1.0);
+                .filter(|pool| {
+                    *pool > 0.0 && *pool <= 9_007_199_254_740_991.0 && pool.fract() == 0.0
+                });
+            // Missing share is supported for older catalogs, but explicitly
+            // malformed data is unknown. A grant cannot widen the pool.
+            let share = match record.get("effective_context_window_percent") {
+                None => Some(1.0),
+                Some(value) => value
+                    .as_f64()
+                    .filter(|percent| percent.is_finite() && *percent > 0.0)
+                    .map(|percent| percent.min(100.0) / 100.0),
+            };
             let account_context_window = pool
-                .map(|pool| ((pool as f64) * share).floor() as u64)
+                .zip(share)
+                .map(|(pool, share)| (pool * share).floor() as u64)
                 .filter(|window| *window > 0);
             Some(CodexAccountModel {
                 slug,
@@ -255,14 +263,13 @@ impl CodexBridge {
             .collect()
     }
 
-    /// Context window the account granted for a model, when the catalog knows
-    /// it. The account may narrow a model's window, never widen it.
-    pub(crate) fn account_context_window(&self, model: &str) -> Option<u64> {
+    /// Preserve the account catalog entry even when its grant is malformed,
+    /// so callers can distinguish an unknown grant from an absent entry.
+    pub(crate) fn account_model(&self, model: &str) -> Option<CodexAccountModel> {
         let slug = resolve_codex_model_slug(model);
         self.account_models()
             .into_iter()
-            .find(|entry| entry.slug == slug)?
-            .account_context_window
+            .find(|entry| entry.slug == slug)
     }
 
     /// Local readiness only. Codex verifies the logged-in account and model
@@ -393,6 +400,7 @@ impl CodexBridge {
         thread::spawn(move || read_frames(stdout, sender, MAX_FRAME_BYTES, MAX_OUTPUT_BYTES));
 
         let mut streamed = String::new();
+        let mut saw_text_frame = false;
         loop {
             ensure_not_cancelled(cancel_flag)?;
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -414,6 +422,7 @@ impl CodexBridge {
                         .map_err(|_| public_bridge_error("CODEX_PROTOCOL_ERROR"))?;
                     match event {
                         BridgeEvent::Text { text } => {
+                            saw_text_frame = true;
                             if streamed.len().saturating_add(text.len()) > MAX_OUTPUT_BYTES {
                                 return Err(public_bridge_error("CODEX_OUTPUT_LIMIT"));
                             }
@@ -461,6 +470,16 @@ impl CodexBridge {
                             });
                         }
                         BridgeEvent::Error { error } => {
+                            // Trust only the bridge's structured, positively
+                            // identified preflight / zero-result connection error,
+                            // also proving no native output frame was observed.
+                            if error.safe_for_local_fallback && !saw_text_frame && streamed.is_empty() {
+                                match error.code.as_str() {
+                                    "CODEX_NO_CREDITS_PREFLIGHT" => return Err(OperatorError::ProviderNoCreditsBeforeRequest),
+                                    "CODEX_NETWORK_UNAVAILABLE_BEFORE_RESULT" => return Err(OperatorError::ProviderNetworkUnavailableBeforeResult),
+                                    _ => {}
+                                }
+                            }
                             return Err(public_bridge_error(&error.code));
                         }
                     }
@@ -602,6 +621,8 @@ struct BridgeTokens {
 #[derive(Deserialize)]
 struct BridgeError {
     code: String,
+    #[serde(default, rename = "safeForLocalFallback")]
+    safe_for_local_fallback: bool,
 }
 
 fn request_payload(
@@ -671,13 +692,23 @@ pub(crate) fn resolve_codex_model_slug(model: &str) -> &str {
     {
         return "gpt-6.1-sol";
     }
+    // The shared TypeScript client applies the low reasoning effort. Native
+    // capability lookup must resolve the preset to the same account model.
+    if normalized.eq_ignore_ascii_case("gpt-6-luna-low")
+        || normalized.eq_ignore_ascii_case("gpt-6-luna low")
+        || normalized.eq_ignore_ascii_case("gpt-6-luna")
+    {
+        return "gpt-6-luna";
+    }
     normalized
 }
 
 /// Official model ids of the Codex family Memphis recognises without an
 /// account catalog. The catalog is authoritative whenever it exists; this set
 /// only covers the case where the Codex CLI has never run on this machine.
-pub(crate) const CODEX_FAMILY_MODELS: &[&str] = &["gpt-6-astra", "gpt-5.6-sol", "gpt-6.1-sol"];
+// Luna API ceiling: https://developers.openai.com/api/docs/models/gpt-6-luna.
+pub(crate) const CODEX_FAMILY_MODELS: &[&str] =
+    &["gpt-6-astra", "gpt-5.6-sol", "gpt-6.1-sol", "gpt-6-luna"];
 
 /// Documented context window of the Codex model family. It only bounds the
 /// account grant from above, because the account grant is what the server
@@ -918,6 +949,24 @@ mod tests {
     }
 
     #[test]
+    fn codex_native_requires_proven_preflight_before_local_fallback() {
+        let safe = Fixture::new(r#"emit({type:'error',error:{code:'CODEX_NO_CREDITS_PREFLIGHT',safeForLocalFallback:true}});"#);
+        assert!(matches!(safe.chat().unwrap_err(), OperatorError::ProviderNoCreditsBeforeRequest));
+        let safe_network = Fixture::new(r#"emit({type:'error',error:{code:'CODEX_NETWORK_UNAVAILABLE_BEFORE_RESULT',safeForLocalFallback:true}});"#);
+        assert!(matches!(safe_network.chat().unwrap_err(), OperatorError::ProviderNetworkUnavailableBeforeResult));
+        for body in [
+            r#"emit({type:'error',error:{code:'CODEX_NO_CREDITS_PREFLIGHT'}});"#,
+            r#"emit({type:'error',error:{code:'CODEX_NO_CREDITS_PREFLIGHT',safeForLocalFallback:false}});"#,
+            r#"emit({type:'error',error:{code:'CODEX_NETWORK_UNAVAILABLE_BEFORE_RESULT',safeForLocalFallback:false}});"#,
+            r#"emit({type:'error',error:{code:'CODEX_TURN_FAILED',safeForLocalFallback:true}});"#,
+            r#"emit({type:'text',text:'partial'});emit({type:'error',error:{code:'CODEX_NO_CREDITS_PREFLIGHT',safeForLocalFallback:true}});"#,
+            r#"emit({type:'text',text:''});emit({type:'error',error:{code:'CODEX_NETWORK_UNAVAILABLE_BEFORE_RESULT',safeForLocalFallback:true}});"#,
+        ] {
+            assert!(matches!(Fixture::new(body).chat().unwrap_err(), OperatorError::Message(_)));
+        }
+    }
+
+    #[test]
     fn codex_native_errors_do_not_publish_child_diagnostics() {
         let fixture = Fixture::new(
             r#"console.error('synthetic-private-detail');emit({type:'error',error:{code:'unknown synthetic-private-detail',message:'synthetic-private-detail'}});"#,
@@ -978,7 +1027,7 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         fs::write(
             root.join("models_cache.json"),
-            r#"{"models":[{"slug":"gpt-6-astra","context_window":272000,"effective_context_window_percent":95}]}"#,
+            r#"{"models":[{"slug":"gpt-6-astra","context_window":272000,"effective_context_window_percent":95},{"slug":"gpt-6-luna","context_window":100000,"effective_context_window_percent":95}]}"#,
         )
         .unwrap();
         let config = OperatorConfig::from_iter([
@@ -995,7 +1044,84 @@ mod tests {
             read_account_context_window(&config, "gpt-6-astra"),
             Some(258_400)
         );
+        assert_eq!(
+            read_account_context_window(&config, "gpt-6-luna-low"),
+            Some(95_000)
+        );
+        assert_eq!(
+            read_account_context_window(&config, "gpt-6-luna"),
+            Some(95_000)
+        );
         assert_eq!(read_account_context_window(&config, "unknown-model"), None);
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn codex_account_grant_never_exceeds_pool_and_malformed_share_is_unknown() {
+        let root = std::env::temp_dir().join(format!(
+            "memphis-native-codex-bad-grant-{}-{}",
+            std::process::id(),
+            NEXT_ID.fetch_add(1, Ordering::SeqCst)
+        ));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join("models_cache.json"),
+            r#"{"models":[
+                {"slug":"gpt-6-luna","context_window":100000,"effective_context_window_percent":125},
+                {"slug":"gpt-6.1-sol","context_window":100000,"effective_context_window_percent":0},
+                {"slug":"gpt-5.6-sol","context_window":100000,"effective_context_window_percent":"95"},
+                {"slug":"negative-share","context_window":100000,"effective_context_window_percent":-1},
+                {"slug":"null-share","context_window":100000,"effective_context_window_percent":null},
+                {"slug":"old-catalog","context_window":100000},
+                {"slug":"invalid-pool","context_window":100000.5}
+            ]}"#,
+        )
+        .unwrap();
+        let config = OperatorConfig::from_iter([
+            ("MEMPHIS_RUNTIME_ROOT", root.to_string_lossy().into_owned()),
+            ("CODEX_HOME", root.to_string_lossy().into_owned()),
+            ("HOME", root.to_string_lossy().into_owned()),
+        ]);
+        assert_eq!(
+            read_account_context_window(&config, "gpt-6-luna-low"),
+            Some(100_000)
+        );
+        for model in [
+            "gpt-6.1-sol-max",
+            "gpt-5.6-sol",
+            "negative-share",
+            "null-share",
+            "invalid-pool",
+        ] {
+            assert_eq!(read_account_context_window(&config, model), None);
+        }
+        assert_eq!(
+            read_account_context_window(&config, "old-catalog"),
+            Some(100_000)
+        );
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn codex_account_catalog_ignores_other_originator_cache() {
+        let root = std::env::temp_dir().join(format!(
+            "memphis-native-codex-originator-{}-{}",
+            std::process::id(),
+            NEXT_ID.fetch_add(1, Ordering::SeqCst)
+        ));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join("models_cache.codex_work_desktop.json"),
+            r#"{"identity":"other-synthetic-originator","models":[{"slug":"gpt-6-luna","context_window":100000}]}"#,
+        )
+        .unwrap();
+        let config = OperatorConfig::from_iter([
+            ("MEMPHIS_RUNTIME_ROOT", root.to_string_lossy().into_owned()),
+            ("CODEX_HOME", root.to_string_lossy().into_owned()),
+            ("HOME", root.to_string_lossy().into_owned()),
+        ]);
+        assert!(read_account_model_catalog(&config).is_none());
+        assert_eq!(read_account_context_window(&config, "gpt-6-luna-low"), None);
         fs::remove_dir_all(&root).ok();
     }
 
@@ -1026,6 +1152,9 @@ mod tests {
         assert_eq!(resolve_codex_model_slug("gpt-6.1-sol max"), "gpt-6.1-sol");
         assert_eq!(resolve_codex_model_slug("GPT-6.1-SOL"), "gpt-6.1-sol");
         assert_eq!(resolve_codex_model_slug("gpt-6-astra"), "gpt-6-astra");
+        assert_eq!(resolve_codex_model_slug("gpt-6-luna-low"), "gpt-6-luna");
+        assert_eq!(resolve_codex_model_slug(" GPT-6-Luna Low "), "gpt-6-luna");
+        assert_eq!(resolve_codex_model_slug("GPT-6-LUNA"), "gpt-6-luna");
         assert_eq!(resolve_codex_model_slug("custom-model"), "custom-model");
     }
 

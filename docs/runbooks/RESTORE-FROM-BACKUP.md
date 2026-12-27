@@ -1,5 +1,7 @@
 # RESTORE-FROM-BACKUP — Memphis Disaster Recovery Runbook
 
+> **SAFETY HOLD:** automatyczne odtwarzanie na działający system (w tym starszy RollbackManager) jest wyłączone. Zachowaj istniejący runtime, bazę, vault i kopie. Standardowe archiwum może zostać zweryfikowane i rozpakowane wyłącznie do nowego, izolowanego katalogu; nie jest to gotowa migracja produkcyjna. Sekrety i tożsamość wymagają osobno uwierzytelnionego pakietu odzyskiwania.
+
 > Authored 2026-09-22, Mavis (MiniMax-M3).
 > Audience: operator (Wodzu) i każdy, kto kiedyś odziedziczy Memphisa.
 > Culture: auditable, reversible, vault-first, anty-hubris.
@@ -141,63 +143,22 @@ cd /tmp && rm -rf "$DRILL"
 
 **Jeśli `chain verify` fail** — archiwum jest uszkodzone. Spróbuj wcześniejsze. Jeśli wszystkie fail, sprawdź off-host.
 
-### B. Restore na produkcję
+### B. Produkcja — operacja zablokowana
 
-> ⚠️ **Anti-hubris check:** restore NADPISUJE istniejące chains. Jeśli masz lokalną pracę od ostatniego backupu — kopia zapasowa PRZED restore.
+Nie wykonuj wcześniejszego przepisu ze zatrzymaniem usługi, podmianą plików lub restartem. Pełne odtworzenie i rollback pozostają wyłączone do czasu implementacji i niezależnej weryfikacji wspólnej blokady zapisu oraz transakcji odpornej na awarie. Zachowaj wszystkie źródłowe dane i kopie.
 
-```bash
-# 1. Zatrzymaj memphis (zapobiega pisaniu w trakcie restore)
-systemctl --user stop memphis.service
+### C. Izolowane rozpakowanie standardowego archiwum
 
-# 2. Backup istniejącego stanu (rollback path)
-cp -a ~/.memphis ~/.memphis.pre-restore-$(date +%s)
-
-# 3. Restore (atomic — zrzuca do nowego dir, potem swap)
-memphis backup restore "$BACKUP"
-# restore flow:
-#   - extract do ~/.memphis.restore-staging/
-#   - merge z istniejącym ~/.memphis/ (chains: append, config: prefer new)
-#   - chain verify na wyniku
-#   - jeśli OK, swap staging → live
-#   - cleanup staging
-
-# 4. Restart
-systemctl --user start memphis.service
-
-# 5. Weryfikacja
-sleep 5
-curl -sS http://127.0.0.1:3000/health | jq '{status, blocks: .runtime.chainMemory.totalBlocks, firstRun: .runtime.firstRun.state}'
-# oczekiwane: status=healthy, blocks=~12068, firstRun.state=initialized-clean (lub initialized-control)
-
-# 6. Audit
-memphis journal append "restore from backup $BACKUP completed at $(date -u +%FT%TZ)"
-```
-
-### C. Restore na świeżym hoście (nowy komputer)
+Użyj istniejącego, prywatnego katalogu nadrzędnego należącego do operatora; docelowy katalog musi jeszcze nie istnieć i nie może zawierać się w bieżącym katalogu Memphis ani kolidować ze ścieżkami instalacji.
 
 ```bash
-# 1. Zainstaluj memphis (bootstrap)
-# patrz: docs/INSTALL.md
-
-# 2. Skopiuj backup z off-host
-rclone sync memphis-backups-remote:bucket ~/.memphis-restore/ --include "*.tar.gz"
-
-# 3. Wybierz najnowsze
-BACKUP=$(ls -t ~/.memphis-restore/*.tar.gz | head -1)
-
-# 4. Odtwórz sekrety
-# a) Vault entries — musisz pamiętać klucze LUB mieć je w innym vault (1Password, etc.)
-#    Na nowym hoście: `memphis vault set <key> <value>` dla każdego
-# b) GitHub PAT — `gh auth login` albo wklej z 1Password
-# c) Tier-2 passphrase — musisz pamiętać; jeśli nie, vault jest NIEDOSTĘPNY
-
-# 5. Restore chains
-memphis backup restore "$BACKUP"
-
-# 6. Restart + verify
-systemctl --user restart memphis.service
-curl -sS http://127.0.0.1:3000/health
+memphis backup verify "$BACKUP"
+memphis backup restore "$BACKUP" --into "$FRESH_RECOVERY_DIR" --json
 ```
+
+Wynik podaje `restoredPath` (nowy katalog `data` w obrębie kontenera) oraz `runtimeDatabasePath` (jeśli archiwum zawierało bazę operacyjną). `.env-redacted` pozostaje nieaktywnym plikiem do przeglądu. Polecenie nie zmienia bieżącego `DATABASE_URL`, dotenv, operatora, vault ani nie uruchamia usługi. Jeśli proces zakończy się niejednoznacznie, zachowaj kontener i wybierz inny nowy katalog dla ponownej próby. Nie utożsamiaj izolowanego wyniku ze sprawnym systemem produkcyjnym.
+
+Cutover/migracja pełnego systemu jest osobnym zadaniem do przejrzenia: wiarygodne źródło archiwum, uwierzytelniony pakiet poświadczeń i zgodna tożsamość, blokada wszystkich zapisów, odtwarzanie odporne na przerwanie, walidacja i możliwość powrotu do niezmienionego źródła. Nie ma obecnie wspieranej automatycznej instrukcji podmiany runtime.
 
 ---
 

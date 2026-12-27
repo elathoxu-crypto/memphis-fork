@@ -34,22 +34,56 @@ const completedItem = (text) =>
     turnId,
     item: { type: 'agentMessage', id: itemId, text },
   });
-const completedTurn = (status = 'completed') =>
+const completedTurn = (status = 'completed', codexErrorInfo = 'other', items = []) =>
   notify('turn/completed', {
     threadId,
     turn: {
       id: turnId,
       status,
-      items: [],
+      items,
       error:
         status === 'failed'
-          ? { message: secretSentinel, codexErrorInfo: 'other', additionalDetails: null }
+          ? { message: secretSentinel, codexErrorInfo, additionalDetails: null }
           : null,
     },
   });
 
 function runTurn() {
   switch (scenario) {
+    case 'connection-unavailable':
+      completedTurn('failed', { httpConnectionFailed: { httpStatusCode: null } });
+      return;
+    case 'stream-connection-unavailable':
+      completedTurn('failed', { responseStreamConnectionFailed: { httpStatusCode: null } });
+      return;
+    case 'disconnected':
+      completedTurn('failed', { responseStreamDisconnected: { httpStatusCode: null } });
+      return;
+    case 'http-forbidden':
+      completedTurn('failed', { httpConnectionFailed: { httpStatusCode: 403 } });
+      return;
+    case 'usage-then-connection':
+      notify('thread/tokenUsage/updated', { threadId, turnId, tokenUsage: {
+        last: { inputTokens: 10, outputTokens: 0, totalTokens: 10 },
+        modelContextWindow: 258400,
+      } });
+      completedTurn('failed', { httpConnectionFailed: { httpStatusCode: null } });
+      return;
+    case 'partial-connection':
+      delta('partial');
+      completedTurn('failed', { responseStreamConnectionFailed: { httpStatusCode: null } });
+      return;
+    case 'hidden-item-connection':
+      completedTurn('failed', { httpConnectionFailed: { httpStatusCode: null } }, [
+        { type: 'reasoning', id: 'hidden', summary: [] },
+      ]);
+      return;
+    case 'tool-then-connection':
+      write({ id: 79, method: 'item/tool/call', params: {
+        threadId, turnId, callId: 'call-fixture', tool: 'memphis_recall', arguments: {},
+      } });
+      completedTurn('failed', { httpConnectionFailed: { httpStatusCode: null } });
+      return;
     case 'no-credits':
       // Workspace credits are exhausted before the turn produces any output.
       notify('account/rateLimits/updated', {
@@ -221,6 +255,12 @@ input.on('line', (line) => {
       });
       break;
     case 'config/read':
+      if (scenario === 'preflight-no-credits') {
+        notify('account/rateLimits/updated', { rateLimits: {
+          credits: { hasCredits: false, unlimited: false, balance: null },
+          rateLimitReachedType: 'workspace_member_credits_depleted',
+        } });
+      }
       reply(message.id, {
         config: {
           mcp_servers: { fixture_server: { command: 'must-not-start' } },

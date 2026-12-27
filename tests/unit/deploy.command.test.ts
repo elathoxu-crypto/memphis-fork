@@ -101,6 +101,28 @@ describe('deploy command', () => {
     expect(process.exitCode).toBe(0);
   });
 
+  it('prints that dry-run did not execute and deployment remains blocked', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    runDeployPipelineMock.mockResolvedValue({
+      success: true,
+      action: 'run',
+      profile: 'build-only',
+      dryRun: true,
+      timestamp: '2026-04-08T00:00:00.000Z',
+      plan: {
+        runtimeRoot: '/private-fixture',
+        profile: 'build-only',
+        executionBlockedReason: 'transactional rollback is unavailable',
+      },
+    });
+    await handleDeployCommand(
+      makeContext('run', { json: false, dryRun: true, profile: 'build-only' }),
+    );
+    expect(log).toHaveBeenCalledWith('mode: dry-run (no execution)');
+    expect(log).toHaveBeenCalledWith('execution blocked: transactional rollback is unavailable');
+    expect(process.exitCode).toBe(0);
+  });
+
   it('maps --latest to rollback index and sets a failing exit code', async () => {
     runDeployPipelineMock.mockResolvedValue({
       success: false,

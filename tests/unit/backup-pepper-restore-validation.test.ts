@@ -76,7 +76,7 @@ describe('restoreBackup — --pepper-restore validates BEFORE destructive swap',
         showProgress: false,
         pepperRestore: 'short',
       }),
-    ).rejects.toThrow(/at least 12 characters/);
+    ).rejects.toThrow(/--pepper-restore is unsupported/);
 
     // Critical: no pre-restore safety backup, no swap. Sentinel still in
     // its original spot, .env unchanged, no new backup file created.
@@ -85,25 +85,25 @@ describe('restoreBackup — --pepper-restore validates BEFORE destructive swap',
     expect(afterBackups).toBe(beforeBackups);
   });
 
-  it('valid pepper still works (regression check)', async () => {
+  it('even a valid pepper is refused without modifying dotenv', async () => {
     const created = await createBackup({
       memphisRoot: env.memphisRoot,
       backupRoot: env.backupRoot,
       tag: 'happy-path',
       showProgress: false,
     });
-    const result = await restoreBackup({
-      file: created.file,
-      memphisRoot: env.memphisRoot,
-      backupRoot: env.backupRoot,
-      confirm: true,
-      showProgress: false,
-      pepperRestore: 'sufficientlyLongPepper999',
-    });
-    expect(result.ok).toBe(true);
-    expect(readFileSync(join(env.memphisRoot, '.env'), 'utf8')).toContain(
-      'MEMPHIS_VAULT_PEPPER=sufficientlyLongPepper999',
-    );
+    const before = readFileSync(join(env.memphisRoot, '.env'), 'utf8');
+    await expect(
+      restoreBackup({
+        file: created.file,
+        memphisRoot: env.memphisRoot,
+        backupRoot: env.backupRoot,
+        confirm: true,
+        showProgress: false,
+        pepperRestore: 'sufficientlyLongPepper999',
+      }),
+    ).rejects.toThrow(/--pepper-restore is unsupported/);
+    expect(readFileSync(join(env.memphisRoot, '.env'), 'utf8')).toBe(before);
   });
 
   it.each(['syntheticPepper\nINJECTED=1', 'syntheticPepper  # suffix'])(
@@ -118,7 +118,7 @@ describe('restoreBackup — --pepper-restore validates BEFORE destructive swap',
           backupRoot: env.backupRoot,
           pepperRestore,
         }),
-      ).rejects.toThrow(/cannot be serialized safely/);
+      ).rejects.toThrow(/--pepper-restore is unsupported/);
       expect(readFileSync(envPath, 'utf8')).toBe(before);
       expect(readdirSync(env.backupRoot)).toEqual([]);
     },

@@ -1,39 +1,17 @@
 /**
- * Scheduled backup loop with restore-drill verification (Phase 1.2).
- *
- * `memphis backup create` exists and works. This module makes it run
- * AUTOMATICALLY on a configurable cadence so operators don't have to
- * remember a cron entry. Without scheduled backups, the first disk
- * failure on a client install wipes the chain + vault and Memphis has
- * no recovery path.
- *
- * Bonus: every Nth backup runs a restore-drill — extracts the just-
- * created archive into a tmp dir and validates the chain. If the
- * extraction or validation fails, we ALERT immediately (rather than
- * discovering at the wrong moment that backups have been silently
- * corrupt for weeks).
- *
- * Env controls:
- *   MEMPHIS_BACKUP_INTERVAL_MS         — default 24h. Min 5 min, max 7 days.
- *                                        Unset = disabled.
- *   MEMPHIS_BACKUP_DRILL_EVERY_N       — run the restore-drill on every
- *                                        Nth backup. Default 7 (so weekly
- *                                        if backup is daily).
- *   MEMPHIS_BACKUP_STALE_ALERT_MS      — alert when the latest backup is
- *                                        older than this. Default 2× interval.
- *   MEMPHIS_BACKUP_KEEP                — retention for the cleaner that
- *                                        runs after each successful backup.
- *                                        Default keeps last 7 scheduled backups.
- *
- * /v1/ops/status surfaces:
- *   { backups: { lastSuccessAt, lastDrillAt, lastError, ageMs, isStale, ... } }
+ * The scheduler's scheduled-backup job owns cron cadence. Legacy callers may
+ * request an interval only while no backup cron is configured. Both use the same
+ * per-root lock, durable evidence and retention policy.
  */
-
-import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
-import { LOG_LEVEL } from '../../config/env-registry.js';
+import { z } from 'zod';
+
+import { acquireProcessLock } from './process-lock.js';
+import { LOG_LEVEL, NODE_ENV } from '../../config/env-registry.js';
 import { getDataDir } from '../../config/paths.js';
+import type { BackupDrillResult } from '../cli/commands/backup.js';
 import { writePrivateAtomicFile } from '../config/private-atomic-file.js';
 import { createPinoLogger } from '../logging/pino.js';
 import { writeSecurityAudit } from '../logging/security-audit.js';
@@ -45,21 +23,47 @@ export const MIN_BACKUP_INTERVAL_MS = 5 * 60 * 1000; // 5 min
 export const MAX_BACKUP_INTERVAL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 export const DEFAULT_DRILL_EVERY_N = 7;
 
-export interface ScheduledBackupState {
+const count = z.number().int().nonnegative();
+const timestamp = z.string().datetime({ offset: true });
+const coverage = z.object({
+  manifestVerified: z.boolean(),
+  chainsChecked: count,
+  blocksChecked: count,
+  databasesChecked: count,
+  sqliteTablesChecked: count,
+  indexesChecked: count,
+  identityChecked: z.boolean(),
+  credentialRecovery: z.enum(['not-included', 'not-verified', 'verified']),
+});
+
+// Do not persist configuration as evidence. Read cadence and nextRun from the
+// authoritative task store even when a separate worker wrote the backup state.
+const evidence = z
+  .object({
+    lastSuccessAt: timestamp.optional(),
+    lastSuccessFile: z.string().optional(),
+    lastSuccessSizeBytes: count.optional(),
+    lastError: z.string().optional(),
+    lastErrorAt: timestamp.optional(),
+    lastDrillAt: timestamp.optional(),
+    lastDrillFile: z.string().optional(),
+    lastDrillOk: z.boolean().optional(),
+    lastDrillError: z.string().optional(),
+    lastCoverage: coverage.optional(),
+    lastScheduledFor: timestamp.optional(),
+    lastScheduledStatus: z.enum(['running', 'success', 'failed']).optional(),
+    totalSuccess: count,
+    totalFailures: count,
+    totalDrills: count,
+  })
+  .refine((value) => !!value.lastScheduledFor === !!value.lastScheduledStatus);
+const savedState = z.object({ schemaVersion: z.literal(1), state: evidence });
+
+export type ScheduledBackupState = z.infer<typeof evidence> & {
   enabled: boolean;
   intervalMs?: number;
-  lastSuccessAt?: string;
-  lastSuccessFile?: string;
-  lastSuccessSizeBytes?: number;
-  lastError?: string;
-  lastErrorAt?: string;
-  lastDrillAt?: string;
-  lastDrillOk?: boolean;
-  lastDrillError?: string;
-  totalSuccess: number;
-  totalFailures: number;
-  totalDrills: number;
-}
+  nextRun?: string;
+};
 
 export interface ScheduledBackupOptions {
   rawEnv?: NodeJS.ProcessEnv;
@@ -72,7 +76,7 @@ export interface ScheduledBackupOptions {
     size: number;
   }>;
   /** Test seam — substitute the restore-drill. */
-  drillFn?: (backupPath: string) => Promise<void>;
+  drillFn?: (backupPath: string) => Promise<z.infer<typeof coverage> | void>;
   /** Test seam — substitute the cleaner. */
   cleanFn?: () => Promise<void>;
   /** Per-tick callback for tests. */
@@ -82,72 +86,77 @@ export interface ScheduledBackupOptions {
 export interface ScheduledBackupHandle {
   stop: () => void;
   /** Run a single tick now (test/manual). Pass `{ forceDrill: true }` to bypass every-N gating (cron task path). */
-  tickNow: (opts?: { forceDrill?: boolean }) => Promise<ScheduledBackupState>;
+  tickNow: (opts?: {
+    forceDrill?: boolean;
+    scheduledFor?: string;
+  }) => Promise<ScheduledBackupState>;
   state: () => ScheduledBackupState;
 }
 
 const states = new Map<string, ScheduledBackupState>();
+const unreadable = 'Persisted backup status is unreadable';
+
 function statePath(rawEnv: NodeJS.ProcessEnv): string {
   return join(getDataDir(rawEnv), 'state', 'scheduled-backup.json');
 }
+
+function useDisk(rawEnv: NodeJS.ProcessEnv): boolean {
+  // Test callers must name the fixture root, including in child processes.
+  return (
+    !!rawEnv.MEMPHIS_DATA_DIR ||
+    (!('VITEST' in process.env) && NODE_ENV.read(process.env) !== 'test')
+  );
+}
+
 function stateFor(rawEnv: NodeJS.ProcessEnv): ScheduledBackupState {
   const path = statePath(rawEnv);
   const cached = states.get(path);
-  if (cached) return cached;
+  if (!useDisk(rawEnv) && cached) return cached;
   const state: ScheduledBackupState = {
     enabled: false,
     totalSuccess: 0,
     totalFailures: 0,
     totalDrills: 0,
   };
-  // Unit tests without an explicit root must never inspect operator state.
-  if (!process.env.VITEST || rawEnv.MEMPHIS_DATA_DIR) {
+  if (useDisk(rawEnv)) {
     try {
-      const saved = JSON.parse(readFileSync(path, 'utf8'));
-      if (saved.schemaVersion === 1 && typeof saved.state === 'object' && saved.state) {
-        for (const key of ['totalSuccess', 'totalFailures', 'totalDrills'] as const) {
-          if (Number.isSafeInteger(saved.state[key]) && saved.state[key] >= 0)
-            state[key] = saved.state[key];
-        }
-        for (const key of [
-          'lastSuccessAt',
-          'lastSuccessFile',
-          'lastError',
-          'lastErrorAt',
-          'lastDrillAt',
-          'lastDrillError',
-        ] as const) {
-          if (typeof saved.state[key] === 'string') state[key] = saved.state[key];
-        }
-        if (typeof saved.state.lastDrillOk === 'boolean')
-          state.lastDrillOk = saved.state.lastDrillOk;
-      }
+      Object.assign(state, savedState.parse(JSON.parse(readFileSync(path, 'utf8'))).state);
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-        state.lastError = 'Persisted backup status is unreadable';
-      }
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') state.lastError = unreadable;
     }
+  }
+  if (cached?.intervalMs) {
+    state.intervalMs = cached.intervalMs;
+    state.enabled = true;
   }
   states.set(path, state);
   return state;
 }
-function cronBackupEnabled(rawEnv: NodeJS.ProcessEnv): boolean {
-  if (process.env.VITEST && !rawEnv.MEMPHIS_DATA_DIR) return false;
+
+function persist(rawEnv: NodeJS.ProcessEnv, state: ScheduledBackupState): void {
+  if (!useDisk(rawEnv)) return;
+  const path = statePath(rawEnv);
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  writePrivateAtomicFile(path, JSON.stringify({ schemaVersion: 1, state: evidence.parse(state) }));
+}
+
+// An unreadable task store (null) cannot authorize an interval fallback.
+function backupCron(
+  rawEnv: NodeJS.ProcessEnv,
+): { enabled: boolean; nextRun?: string } | null | undefined {
+  if (!useDisk(rawEnv)) return;
   const path = join(getDataDir(rawEnv), 'config', 'scheduler', 'tasks.json');
-  if (!existsSync(path)) return false;
   try {
     const tasks: unknown = JSON.parse(readFileSync(path, 'utf8'));
-    return (
-      Array.isArray(tasks) &&
-      tasks.some(
-        (task) =>
-          task?.enabled === true &&
-          task?.command?.type === 'builtin' &&
-          task?.command?.job === 'scheduled-backup',
-      )
+    if (!Array.isArray(tasks)) return null;
+    const jobs = tasks.filter(
+      (task) => task?.command?.type === 'builtin' && task.command.job === 'scheduled-backup',
     );
-  } catch {
-    return false;
+    const job = jobs.find((task) => task.enabled === true);
+    if (job) return { enabled: true, nextRun: timestamp.safeParse(job.nextRun).data };
+    if (jobs.length > 0) return { enabled: false };
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT' ? undefined : null;
   }
 }
 
@@ -177,9 +186,13 @@ function readKeep(rawEnv: NodeJS.ProcessEnv): number {
 }
 
 /** Extract and validate archived chains and SQLite, without touching live state. */
-async function defaultDrill(backupPath: string): Promise<void> {
+async function defaultDrill(backupPath: string): Promise<BackupDrillResult> {
   const { drillBackup } = await import('../cli/commands/backup.js');
-  await drillBackup(backupPath);
+  const result = await drillBackup(backupPath, { recordVerification: true });
+  if (!result.manifestVerified || !result.chainsChecked || !result.blocksChecked) {
+    throw new Error('Insufficient scheduled backup coverage');
+  }
+  return result;
 }
 
 /**
@@ -193,12 +206,17 @@ export function startScheduledBackupLoop(
   options: ScheduledBackupOptions = {},
 ): ScheduledBackupHandle {
   const rawEnv = options.rawEnv ?? process.env;
-  const state = stateFor(rawEnv);
+  let state = stateFor(rawEnv);
   // Interval is bound at setInterval and can't change post-start.
   // drillEveryN + keep ARE classified hot in mutability.ts, so we
   // re-read them on every tick (Codex Round 6 P2 fix on PR #120).
-  const cron = options.schedule === 'cron' || cronBackupEnabled(rawEnv);
-  const interval = cron ? null : (options.intervalMs ?? readIntervalFromEnv(rawEnv));
+  const task = backupCron(rawEnv);
+  const cron = task?.enabled ?? options.schedule === 'cron';
+  const root = getDataDir(rawEnv);
+  // A custom root must never fall back to the process's operational database.
+  const source = rawEnv === process.env ? {} : { memphisRoot: root };
+  const interval =
+    cron || task !== undefined ? null : (options.intervalMs ?? readIntervalFromEnv(rawEnv));
   const drillFn = options.drillFn ?? defaultDrill;
 
   const createBackupFn =
@@ -207,7 +225,7 @@ export function startScheduledBackupLoop(
       // Dynamic import to avoid pulling backup module into tests
       // that just want to stub createBackupFn.
       const { createBackup } = await import('../cli/commands/backup.js');
-      const result = await createBackup({ tag: 'scheduled', showProgress: false });
+      const result = await createBackup({ ...source, tag: 'scheduled', showProgress: false });
       return { backupPath: result.backupPath, file: result.file, size: result.size };
     });
   const cleanFn =
@@ -216,59 +234,27 @@ export function startScheduledBackupLoop(
       // Re-read keep on each clean so /config set MEMPHIS_BACKUP_KEEP
       // actually takes effect immediately.
       const { cleanBackups } = await import('../cli/commands/backup.js');
-      await cleanBackups({ keep: readKeep(rawEnv), tag: 'scheduled' });
+      await cleanBackups({ memphisRoot: root, keep: readKeep(rawEnv), tag: 'scheduled' });
     });
 
   let inFlight = false;
 
-  const tickNow = async (opts: { forceDrill?: boolean } = {}): Promise<ScheduledBackupState> => {
-    if (inFlight) {
-      log.warn(
-        { event: 'backup.scheduled.overlap' },
-        'scheduled backup skipped — prior tick still running',
-      );
-      return state;
-    }
-    inFlight = true;
+  const run = async (forceDrill: boolean): Promise<void> => {
     try {
       // Re-read on each tick so hot-reload via /config set picks up.
       const drillEveryN = readDrillEveryN(rawEnv);
       log.info({ event: 'backup.scheduled.start' }, 'scheduled backup starting');
       const result = await createBackupFn();
-      state.lastSuccessAt = new Date().toISOString();
-      state.lastSuccessFile = result.file;
-      state.lastSuccessSizeBytes = result.size;
-      state.lastError = undefined;
-      state.lastErrorAt = undefined;
-      state.totalSuccess += 1;
-      let successOrdinal = state.totalSuccess;
-      if (!options.createBackupFn) {
-        try {
-          const { listBackups } = await import('../cli/commands/backup.js');
-          const archives = await listBackups();
-          successOrdinal = archives.backups.filter((backup) => backup.tag === 'scheduled').length;
-        } catch {
-          // The in-process count remains a safe fallback.
-        }
-      }
-      log.info(
-        {
-          event: 'backup.scheduled.success',
-          file: result.file,
-          sizeBytes: result.size,
-        },
-        'scheduled backup succeeded',
-      );
-      writeSecurityAudit({
-        action: 'system.backup.scheduled',
-        status: 'allowed',
-        details: { file: result.file, sizeBytes: result.size },
-      });
-
       // Restore-drill every Nth success, or forced (cron path: force=true)
-      if (opts.forceDrill || successOrdinal % drillEveryN === 0) {
+      if (
+        forceDrill ||
+        state.lastDrillOk === false ||
+        (state.totalSuccess + 1) % drillEveryN === 0
+      ) {
+        state.lastDrillFile = result.file;
         try {
-          await drillFn(result.backupPath);
+          const checked = await drillFn(result.backupPath);
+          state.lastCoverage = checked ? coverage.parse(checked) : undefined;
           state.lastDrillAt = new Date().toISOString();
           state.lastDrillOk = true;
           state.lastDrillError = undefined;
@@ -277,10 +263,13 @@ export function startScheduledBackupLoop(
             { event: 'backup.scheduled.drill.success', file: result.file },
             'restore-drill verified archived chains and SQLite; credentials not verified',
           );
-        } catch (err) {
+        } catch {
           state.lastDrillAt = new Date().toISOString();
           state.lastDrillOk = false;
-          state.lastDrillError = err instanceof Error ? err.message : String(err);
+          state.lastDrillError = 'Scheduled backup drill failed';
+          state.lastError = state.lastDrillError;
+          state.lastErrorAt = state.lastDrillAt;
+          state.totalFailures += 1;
           state.totalDrills += 1;
           log.error(
             {
@@ -295,23 +284,38 @@ export function startScheduledBackupLoop(
             status: 'blocked',
             details: { file: result.file, error: state.lastDrillError },
           });
+          return;
         }
       }
 
-      // Preserve previous recovery candidates if the newest drill failed.
+      // A failed required drill cannot refresh the last successful archive.
+      state.lastSuccessAt = new Date().toISOString();
+      state.lastSuccessFile = result.file;
+      state.lastSuccessSizeBytes = result.size;
+      state.lastError = undefined;
+      state.lastErrorAt = undefined;
+      state.totalSuccess += 1;
+      log.info(
+        {
+          event: 'backup.scheduled.success',
+          file: result.file,
+          sizeBytes: result.size,
+        },
+        'scheduled backup succeeded',
+      );
+      writeSecurityAudit({
+        action: 'system.backup.scheduled',
+        status: 'allowed',
+        details: { file: result.file, sizeBytes: result.size },
+      });
+
       try {
-        if (state.lastDrillOk !== false) await cleanFn();
-      } catch (err) {
-        log.warn(
-          {
-            event: 'backup.scheduled.clean.failed',
-            error: err instanceof Error ? err.message : String(err),
-          },
-          'backup cleanup failed (non-fatal)',
-        );
+        await cleanFn();
+      } catch {
+        log.warn({ event: 'backup.scheduled.clean.failed' }, 'backup cleanup failed (non-fatal)');
       }
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
+    } catch {
+      const message = 'Scheduled backup creation failed';
       state.lastError = message;
       state.lastErrorAt = new Date().toISOString();
       state.totalFailures += 1;
@@ -321,21 +325,66 @@ export function startScheduledBackupLoop(
         status: 'blocked',
         details: { error: message },
       });
-    } finally {
-      if (!options.createBackupFn || rawEnv.MEMPHIS_DATA_DIR) {
-        try {
-          const path = statePath(rawEnv);
-          mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-          writePrivateAtomicFile(path, JSON.stringify({ schemaVersion: 1, state }));
-        } catch {
-          state.lastError = 'Backup status could not be persisted';
-          state.lastErrorAt = new Date().toISOString();
-        }
+    }
+  };
+
+  const tickNow: ScheduledBackupHandle['tickNow'] = async (opts = {}) => {
+    const failed = (message: string): ScheduledBackupState => ({
+      ...state,
+      lastError: message,
+      lastErrorAt: new Date().toISOString(),
+    });
+    if (inFlight) return failed('Scheduled backup already running');
+    inFlight = true;
+    let lock: ReturnType<typeof acquireProcessLock> | undefined;
+    try {
+      if (useDisk(rawEnv)) {
+        lock = acquireProcessLock({ dataDir: join(root, 'state', 'scheduled-backup') });
+        if (!lock.acquired) return failed('Scheduled backup already running');
+        state = stateFor(rawEnv);
+        state.enabled = cron || interval !== null;
+        if (state.lastError === unreadable) return state;
       }
+      const occurrence = opts.scheduledFor;
+      if (occurrence) {
+        if (!timestamp.safeParse(occurrence).success) return failed('Invalid backup occurrence');
+        if (
+          state.lastScheduledFor &&
+          Date.parse(occurrence) <= Date.parse(state.lastScheduledFor)
+        ) {
+          if (Date.parse(occurrence) < Date.parse(state.lastScheduledFor)) {
+            return failed('Superseded backup occurrence');
+          }
+          if (state.lastScheduledStatus === 'running') {
+            // The previous owner died after claiming this occurrence. Its archive
+            // may already have been published. Never repeat uncertain side effects.
+            state.lastScheduledStatus = 'failed';
+            state.lastError = 'Interrupted backup, outcome unknown';
+            state.lastErrorAt = new Date().toISOString();
+            state.totalFailures += 1;
+            persist(rawEnv, state);
+          }
+          return state;
+        }
+        // Persist the claim before any archive, drill or retention side effect.
+        state.lastScheduledFor = occurrence;
+        state.lastScheduledStatus = 'running';
+        persist(rawEnv, state);
+      }
+      await run(opts.forceDrill === true);
+      if (occurrence) {
+        state.lastScheduledStatus =
+          state.lastError || state.lastDrillOk === false ? 'failed' : 'success';
+      }
+      persist(rawEnv, state);
+      return state;
+    } catch {
+      return failed('Backup status could not be persisted');
+    } finally {
+      lock?.release();
       inFlight = false;
       options.onTick?.(state);
     }
-    return state;
   };
 
   if (interval === null) {
@@ -350,7 +399,9 @@ export function startScheduledBackupLoop(
 
   state.enabled = true;
   state.intervalMs = interval;
-  const timer = setInterval(() => void tickNow(), interval);
+  const timer = setInterval(() => {
+    if (backupCron(rawEnv) === undefined) void tickNow();
+  }, interval);
   if (typeof timer === 'object' && 'unref' in timer) {
     timer.unref();
   }
@@ -366,7 +417,10 @@ export function startScheduledBackupLoop(
   );
 
   return {
-    stop: () => clearInterval(timer),
+    stop: () => {
+      clearInterval(timer);
+      states.delete(statePath(rawEnv));
+    },
     tickNow,
     state: () => state,
   };
@@ -379,15 +433,23 @@ export function getScheduledBackupState(rawEnv: NodeJS.ProcessEnv = process.env)
   isStale: boolean;
 } {
   const state = stateFor(rawEnv);
-  if (cronBackupEnabled(rawEnv)) state.enabled = true;
+  const cron = backupCron(rawEnv);
+  if (cron) {
+    state.enabled = cron.enabled;
+    state.nextRun = cron.nextRun;
+    state.intervalMs = undefined;
+  } else if (cron === null) {
+    state.enabled = false;
+    state.lastError = 'Backup schedule is unreadable';
+  }
   const ageMs = state.lastSuccessAt ? Date.now() - new Date(state.lastSuccessAt).getTime() : null;
-  const intervalMs =
-    state.intervalMs ??
-    readIntervalFromEnv(rawEnv) ??
-    (cronBackupEnabled(rawEnv) ? DEFAULT_BACKUP_INTERVAL_MS : null);
+  const intervalMs = cron
+    ? DEFAULT_BACKUP_INTERVAL_MS
+    : (state.intervalMs ?? readIntervalFromEnv(rawEnv));
   const staleThreshold = readStaleThresholdMs(rawEnv, intervalMs);
   const isStale =
-    state.enabled && ageMs !== null && staleThreshold !== null && ageMs > staleThreshold;
+    state.enabled &&
+    (ageMs === null ? !!state.lastError : staleThreshold !== null && ageMs > staleThreshold);
   return { state: { ...state }, ageMs, isStale };
 }
 

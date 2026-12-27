@@ -17,14 +17,7 @@
  *     root's `.env`, NOT in memphisRoot/.env
  */
 
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -80,7 +73,7 @@ describe('--pepper-restore writes to installRoot/.env (not memphisRoot/.env)', (
     tearDown(env);
   });
 
-  it('lands the pepper line in the install-root dotenv that the daemon actually reads', async () => {
+  it('refuses pepper restoration without creating the install-root dotenv', async () => {
     const pepperValue = 'restoredPepper2026';
     const created = await createBackup({
       memphisRoot: env.memphisRoot,
@@ -94,19 +87,20 @@ describe('--pepper-restore writes to installRoot/.env (not memphisRoot/.env)', (
     const memphisEnvPath = join(env.memphisRoot, '.env');
     expect(existsSync(installEnvPath)).toBe(false);
 
-    await restoreBackup({
-      file: created.file,
-      memphisRoot: env.memphisRoot,
-      backupRoot: env.backupRoot,
-      confirm: true,
-      showProgress: false,
-      pepperRestore: pepperValue,
-    });
+    await expect(
+      restoreBackup({
+        file: created.file,
+        memphisRoot: env.memphisRoot,
+        backupRoot: env.backupRoot,
+        confirm: true,
+        showProgress: false,
+        pepperRestore: pepperValue,
+      }),
+    ).rejects.toThrow(/--pepper-restore is unsupported/);
 
     // The pepper line MUST land at installRoot/.env — that's the path the
     // daemon's dotenv loader reads. Anything else is the bug we're guarding.
-    expect(existsSync(installEnvPath)).toBe(true);
-    expect(readFileSync(installEnvPath, 'utf8')).toContain(`MEMPHIS_VAULT_PEPPER=${pepperValue}`);
+    expect(existsSync(installEnvPath)).toBe(false);
 
     // memphisRoot/.env may or may not exist depending on whether the
     // archive contained a .env (this fixture didn't seed one), but if it

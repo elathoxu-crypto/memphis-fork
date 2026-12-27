@@ -27,6 +27,13 @@ async function main(): Promise<void> {
 main().catch((error: unknown) => {
   const safe =
     error instanceof CodexProviderError ? error : new CodexProviderError('CODEX_PROTOCOL_ERROR');
-  emit({ type: 'error', error: { code: safe.code, message: safe.message } });
+  emit({
+    type: 'error',
+    error: {
+      code: safe.code,
+      message: safe.message,
+      safeForLocalFallback: safe.safeForLocalFallback,
+    },
+  });
   process.exitCode = 1;
 });

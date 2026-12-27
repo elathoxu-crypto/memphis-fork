@@ -16,6 +16,5 @@ Nice=15
 IOSchedulingClass=best-effort
 IOSchedulingPriority=7
 Restart=no
-SuccessExitStatus=1
-# tar exit 1 on warnings (file-changed) even with --warning=no-* suppress; archive is valid
+# Runner exit 1 is a failed backup. A scheduler-owned skip returns 0.
 # stdout/stderr to journal; the runner prints its status JSON

@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Quarterly disaster-restore drill — proves backups are restorable + chain
-# integrity verifies on a fresh runtime tree. Designed to run as a `memphis
+# Quarterly ordinary-archive drill — verifies isolated data recovery, not
+# complete credential recovery or deployment. Designed to run as a `memphis
 # schedule add` task at "0 4 1 */3 *" (4 AM, first day of every third month).
 #
-# Self-contained: takes a fresh backup, restores into a tmpdir, runs
-# `memphis chain verify` against the restored runtime, and audits the result.
+# Self-contained: takes a fresh backup, restores into a fresh recovery container,
+# runs an independent archive content drill, and audits the result.
 # Operator's actual runtime is untouched throughout.
 #
 # On failure the temp directory and drill log are PRESERVED so the operator
@@ -50,37 +50,30 @@ STEP "2/5 — Verify backup file integrity"
 node bin/memphis.js backup verify "$BACKUP_FILE" --json >/dev/null 2>&1 || FAIL "backup verify rejected $BACKUP_FILE"
 PASS "backup file passes integrity check"
 
-STEP "3/5 — Restore into isolated tmpdir ($TMPDIR/restored)"
-RESTORE_DIR="$TMPDIR/restored"
-mkdir -p "$RESTORE_DIR"
-# Restore into the isolated dir by overriding MEMPHIS_DATA_DIR. The restore
-# command writes into the runtime root resolved at the time it runs, so we
-# point it at our tmpdir.
-MEMPHIS_DATA_DIR="$RESTORE_DIR" \
-  node bin/memphis.js backup restore "$BACKUP_FILE" --yes --json \
-  >"$DRILL_LOG" 2>&1 || FAIL "restore failed — see $DRILL_LOG"
-PASS "restore completed into $RESTORE_DIR"
+STEP "3/5 — Restore into fresh isolated container ($TMPDIR/restored)"
+RECOVERY_CONTAINER="$TMPDIR/restored"
+RESTORE_DIR="$RECOVERY_CONTAINER/data"
+# Do not override MEMPHIS_DATA_DIR or DATABASE_URL: these are installation
+# inputs, not authority to replace live files. The explicit destination must
+# not exist, and the CLI returns the complete new data root.
+node bin/memphis.js backup restore "$BACKUP_FILE" --into "$RECOVERY_CONTAINER" --yes --json \
+  >"$DRILL_LOG" 2>&1 || FAIL "isolated recovery failed — see $DRILL_LOG"
+[[ -d "$RESTORE_DIR" && ! -L "$RESTORE_DIR" ]] || FAIL "isolated data root missing — see $DRILL_LOG"
+grep -Fq "\"restoredPath\": \"$RESTORE_DIR\"" "$DRILL_LOG" || FAIL "restore did not report the expected isolated data root"
+grep -Fq '"isolated": true' "$DRILL_LOG" || FAIL "restore did not report isolation"
+PASS "isolated generation validated and published in $RESTORE_DIR"
 
-STEP "4/5 — Verify chain integrity in restored tree"
-MEMPHIS_DATA_DIR="$RESTORE_DIR" \
-  node bin/memphis.js chain verify --json \
-  >>"$DRILL_LOG" 2>&1 || FAIL "chain verify rejected restored runtime — see $DRILL_LOG"
-PASS "chain integrity verified on restored tree"
+STEP "4/5 — Independently repeat archive content drill"
+node bin/memphis.js backup drill "$BACKUP_FILE" --json \
+  >>"$DRILL_LOG" 2>&1 || FAIL "isolated archive drill failed — see $DRILL_LOG"
+PASS "archive drill revalidated chains, SQLite and inventory"
 
-STEP "5/5 — Smoke check: rebuild chain index, count entries"
-# `rebuildChainIndexes()` (src/core/chain-index-rebuild.ts:102) returns
-# { ok, indexPath, sourcesScanned, sourcesImported, corruptedSources,
-#   missingIndexRecovered, entries }.
-REBUILD_OUT="$(MEMPHIS_DATA_DIR="$RESTORE_DIR" node bin/memphis.js chain rebuild --json 2>/dev/null || echo '{}')"
-ENTRIES="$(echo "$REBUILD_OUT" | grep -oE '"entries":\s*[0-9]+' | sed 's/.*: *//' | head -1 || echo "0")"
-SOURCES_SCANNED="$(echo "$REBUILD_OUT" | grep -oE '"sourcesScanned":\s*[0-9]+' | sed 's/.*: *//' | head -1 || echo "0")"
-if [[ "${ENTRIES:-0}" -lt 1 && "${SOURCES_SCANNED:-0}" -lt 1 ]]; then
-  SKIP "chain rebuild reported 0 entries — fresh installs are valid; not failing the drill"
-else
-  PASS "rebuild covered $SOURCES_SCANNED source(s), $ENTRIES entries"
-fi
+STEP "5/5 — Verify no credential bootstrap or runtime start"
+[[ ! -e "$RESTORE_DIR/.env" && ! -L "$RESTORE_DIR/.env" ]] || FAIL "unexpected installation dotenv"
+[[ ! -e "$RESTORE_DIR/vault" && ! -L "$RESTORE_DIR/vault" ]] || FAIL "unexpected vault directory"
+PASS "isolated data export only; no live cutover or credentials restored"
 
 echo ""
-PASS "quarterly-restore-drill complete — backup tag='$TAG' restored cleanly"
+PASS "quarterly-restore-drill complete — backup tag='$TAG' recovered in isolation (not live cutover)"
 echo "   backup file: $BACKUP_FILE"
 echo "   restore dir: $RESTORE_DIR (cleaned on exit)"

@@ -119,7 +119,7 @@ describe('setup and ordinary restore protect the existing vault', () => {
           file: join(root, 'not-opened.tar.gz'),
           memphisRoot: env.MEMPHIS_DATA_DIR!,
         }),
-      ).rejects.toThrow(/Restore refused: this archive does not carry a protected vault/);
+      ).rejects.toThrow(/In-place restore is disabled/);
 
       const reader = spawnSync(
         process.execPath,

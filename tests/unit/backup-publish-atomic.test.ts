@@ -13,6 +13,7 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 import { cleanBackups, createBackup, listBackups } from '../../src/infra/cli/commands/backup.js';
+import { writeBackupChain } from '../helpers/backup-chain.js';
 
 const RUNNER = 'scripts/scheduled-backup-runner.mjs';
 
@@ -66,7 +67,7 @@ describe('backup publication is atomic: nothing incomplete is ever visible', () 
     const backups = join(data, 'backups');
     mkdirSync(join(data, 'chains'), { recursive: true });
     mkdirSync(backups, { recursive: true });
-    writeFileSync(join(data, 'chains', 'journal-000001.json'), '{}');
+    writeBackupChain(data);
     writeFileSync(join(data, 'vault-state.json'), '{}');
     writeFileSync(join(data, 'vault-entries.json'), '[]');
     // Two shapes, because they fail for different reasons:
@@ -103,7 +104,7 @@ describe('backup publication is atomic: nothing incomplete is ever visible', () 
     const backups = join(data, 'backups');
     mkdirSync(join(data, 'chains'), { recursive: true });
     mkdirSync(backups, { recursive: true });
-    writeFileSync(join(data, 'chains', 'journal-000001.json'), '{}');
+    writeBackupChain(data);
     writeFileSync(join(data, 'vault-state.json'), '{}');
     writeFileSync(join(data, 'vault-entries.json'), '[]');
 
@@ -123,7 +124,7 @@ describe('backup publication is atomic: nothing incomplete is ever visible', () 
     // Strongest available proof that publication is complete: the archive
     // tar wrote must be readable and must contain the chain file we seeded.
     const tarList = execFileSync('tar', ['-tzf', created.backupPath], { encoding: 'utf8' });
-    expect(tarList).toContain('chains/journal-000001.json');
+    expect(tarList).toContain('chains/journal/000001.json');
     // And the secret files must be absent from the real archive.
     expect(tarList).not.toContain('vault-entries.json');
     expect(tarList).not.toContain('vault-state.json');
@@ -163,7 +164,7 @@ describe('backup publication is atomic: nothing incomplete is ever visible', () 
     const backups = join(data, 'backups');
     mkdirSync(join(data, 'chains'), { recursive: true });
     mkdirSync(backups, { recursive: true });
-    writeFileSync(join(data, 'chains', 'journal-000001.json'), '{}');
+    writeBackupChain(data);
     writeFileSync(join(data, 'vault-state.json'), '{}');
     writeFileSync(join(data, 'vault-entries.json'), '[]');
 

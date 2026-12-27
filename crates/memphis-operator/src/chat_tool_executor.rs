@@ -263,29 +263,156 @@ pub(crate) fn execute_native_tool_for_turn(
     result
 }
 
-fn explicit_native_tool_policy(runtime: &OperatorRuntime, tool_name: &str) -> Option<String> {
+#[derive(Debug, PartialEq, Eq)]
+enum NativeExplicitPolicy {
+    Policy(String),
+    NoRow,
+    MissingStore,
+    Unavailable,
+}
+
+fn explicit_native_tool_policy(runtime: &OperatorRuntime, tool_name: &str) -> NativeExplicitPolicy {
     let path = std::path::Path::new(&runtime.config.database_path);
-    if !path.exists() {
-        return None;
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return NativeExplicitPolicy::MissingStore,
+        _ => return NativeExplicitPolicy::Unavailable,
     }
     let conn = match rusqlite::Connection::open_with_flags(
         path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     ) {
         Ok(conn) => conn,
-        Err(_) => return Some("__unavailable__".to_string()),
+        Err(_) => return NativeExplicitPolicy::Unavailable,
     };
-    let _ = conn.busy_timeout(std::time::Duration::from_millis(2000));
-    match conn.query_row(
-        "SELECT policy FROM tool_permissions WHERE tool_name = ?1",
-        rusqlite::params![tool_name],
-        |row| row.get::<_, String>(0),
-    ) {
-        Ok(policy) => Some(policy),
-        Err(rusqlite::Error::QueryReturnedNoRows) => None,
-        Err(error) if error.to_string().contains("no such table:") => None,
-        Err(_) => Some("__unavailable__".to_string()),
+    if conn.busy_timeout(std::time::Duration::from_millis(2000)).is_err() {
+        return NativeExplicitPolicy::Unavailable;
     }
+    match conn.query_row("SELECT type FROM sqlite_master WHERE name='tool_permissions'", [], |row| row.get::<_, String>(0)) {
+        Ok(kind) if kind == "table" => {}
+        Err(rusqlite::Error::QueryReturnedNoRows) => return NativeExplicitPolicy::MissingStore,
+        _ => return NativeExplicitPolicy::Unavailable,
+    }
+    // A malformed store with duplicate rows must not turn a denial into an
+    // arbitrary first-row allow. No record in an intact table is a valid
+    // absence of an explicit override, not unconditional permission.
+    let result = (|| -> Result<NativeExplicitPolicy, rusqlite::Error> {
+        let mut statement = conn.prepare("SELECT policy FROM tool_permissions WHERE tool_name=?1 LIMIT 2")?;
+        let mut rows = statement.query(rusqlite::params![tool_name])?;
+        let Some(row) = rows.next()? else { return Ok(NativeExplicitPolicy::NoRow); };
+        let policy = row.get::<_, String>(0)?;
+        if rows.next()?.is_some() { return Ok(NativeExplicitPolicy::Unavailable); }
+        Ok(NativeExplicitPolicy::Policy(policy))
+    })();
+    result.unwrap_or(NativeExplicitPolicy::Unavailable)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NativeMode { Full, Quiet, Balanced, Paranoid }
+
+impl NativeMode {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "full" => Some(Self::Full), "quiet" => Some(Self::Quiet),
+            "balanced" => Some(Self::Balanced), "paranoid" => Some(Self::Paranoid),
+            _ => None,
+        }
+    }
+    fn allows(self, tier: u8) -> bool {
+        match self { Self::Full => true, Self::Quiet => tier <= 1,
+            Self::Balanced => tier == 0, Self::Paranoid => false }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NativeManifestPolicy {
+    Allow,
+    Approval(&'static str),
+    Invalid,
+}
+
+/// Mirror the persisted v1 soul-manifest envelope accepted by the gateway.
+/// This reads no verifier values into the decision or diagnostics. Unknown
+/// versions and malformed authorization state must not manufacture grants.
+fn valid_policy_manifest(value: &Value) -> bool {
+    let nonempty = |value: &Value, key: &str| value.get(key).and_then(Value::as_str).is_some_and(|text| !text.trim().is_empty());
+    if value.get("schemaVersion").and_then(Value::as_u64) != Some(1) || !nonempty(value, "generatedAt") { return false; }
+    let Some(identity) = value.get("identity") else { return false; };
+    if !["agentName", "ownerName", "runtimeMode", "createdAt"].iter().all(|key| nonempty(identity, key))
+        || identity.get("did").is_some_and(|v| !v.is_string()) { return false; }
+    let Some(capabilities) = value.get("capabilities") else { return false; };
+    if !["tools", "chains", "channels", "providers"].iter().all(|key| capabilities.get(*key).and_then(Value::as_array).is_some_and(|items| items.iter().all(Value::is_string)))
+        || !capabilities.get("rustBridge").is_some_and(Value::is_boolean) { return false; }
+    let Some(boundaries) = value.get("boundaries") else { return false; };
+    if !["tier0", "tier1", "tier2"].iter().all(|key| boundaries.get(*key).is_some_and(|tier| nonempty(tier, "auth") && nonempty(tier, "scope"))) { return false; }
+    let Some(evolution) = value.get("evolution") else { return false; };
+    if !["autoApproveReflections", "requirePassphraseForTier2", "snapshotBeforeEvolution"].iter().all(|key| evolution.get(*key).is_some_and(Value::is_boolean))
+        || evolution.get("passphraseHash").is_some_and(|v| !v.is_string())
+        || evolution.get("tier2AuthMode").is_some_and(|v| !v.as_str().is_some_and(|s| matches!(s,"operator" | "separate"))) { return false; }
+    if value.get("cognitiveMode").is_some_and(|v| !v.as_str().is_some_and(|s| matches!(s,"A" | "B" | "C" | "D" | "E")))
+        || value.get("cognitiveModeUpdatedAt").is_some_and(|v| !v.is_string()) { return false; }
+    true
+}
+
+fn native_manifest_policy(manifest: &Value, mode_override: Option<&str>, tool_name: &str, tier: u8) -> NativeManifestPolicy {
+    if !valid_policy_manifest(manifest) { return NativeManifestPolicy::Invalid; }
+    let persisted_mode = match manifest.get("mode") {
+        None => NativeMode::Balanced,
+        Some(value) => match value.as_str().and_then(NativeMode::parse) { Some(mode) => mode, None => return NativeManifestPolicy::Invalid },
+    };
+    // Like the gateway, invalid transient overrides do not replace a valid
+    // persisted mode. Missing/invalid manifests are handled separately.
+    let mode = mode_override.and_then(NativeMode::parse).unwrap_or(persisted_mode);
+    let rules = match manifest.get("trustRules") {
+        None => &[][..],
+        Some(value) => match value.as_array() { Some(rules) => rules.as_slice(), None => return NativeManifestPolicy::Invalid },
+    };
+    // Validate the entire authorization list before selecting its first
+    // matching exact or wildcard rule (same first-match order as TS).
+    if rules.iter().any(|rule| !rule.get("tool").and_then(Value::as_str).is_some_and(|name| !name.is_empty())
+        || !rule.get("autoApprove").is_some_and(Value::is_boolean)
+        || !rule.get("addedAt").and_then(Value::as_str).is_some_and(|text| !text.is_empty())
+        || rule.get("condition").is_some_and(|condition| !condition.is_object())) {
+        return NativeManifestPolicy::Invalid;
+    }
+    if let Some(rule) = rules.iter().find(|rule| rule["tool"] == tool_name || rule["tool"] == "*") {
+        if rule["autoApprove"] != true { return NativeManifestPolicy::Approval("persisted trust rule requires approval"); }
+        // The TS resolver currently ignores condition contents. Native has
+        // no authoritative evaluator for scopes/conditions, so a nonempty
+        // conditional auto-approve rule cannot safely grant permission.
+        if rule.get("condition").and_then(Value::as_object).is_some_and(|fields| !fields.is_empty()) {
+            return NativeManifestPolicy::Approval("conditional trust rule is not evaluated natively");
+        }
+        return NativeManifestPolicy::Allow;
+    }
+    if mode.allows(tier) { NativeManifestPolicy::Allow }
+    else { NativeManifestPolicy::Approval("persisted autonomy mode requires approval") }
+}
+
+/// Use only the persisted operator policy, not `ensure_soul_manifest`, whose
+/// generated first-run description includes default auto-approve rules.
+fn load_native_manifest_policy(runtime: &OperatorRuntime, tool_name: &str, tier: u8) -> NativeManifestPolicy {
+    use std::io::Read;
+    let path = runtime.config.data_dir.join("config").join("soul-manifest.json");
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt; options.custom_flags(libc::O_NOFOLLOW); }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // Genuine fresh/missing manifest: use the same balanced, empty
+            // trust defaults as TS defaultManifest, never generated grants.
+            return if NativeMode::Balanced.allows(tier) { NativeManifestPolicy::Allow }
+                else { NativeManifestPolicy::Approval("no persisted manifest; balanced default requires approval") };
+        }
+        Err(_) => return NativeManifestPolicy::Invalid,
+    };
+    const MAX_POLICY_BYTES: u64 = 1_048_576;
+    if !file.metadata().is_ok_and(|metadata| metadata.is_file() && metadata.len() <= MAX_POLICY_BYTES) { return NativeManifestPolicy::Invalid; }
+    let mut bytes = Vec::new();
+    if file.take(MAX_POLICY_BYTES + 1).read_to_end(&mut bytes).is_err() || bytes.len() as u64 > MAX_POLICY_BYTES { return NativeManifestPolicy::Invalid; }
+    let Ok(value) = serde_json::from_slice::<Value>(&bytes) else { return NativeManifestPolicy::Invalid; };
+    native_manifest_policy(&value, runtime.config.env("MEMPHIS_AUTONOMY_MODE"), tool_name, tier)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -346,9 +473,11 @@ fn execute_native_tool_inner(
             ),
         ));
     }
-    match explicit_native_tool_policy(runtime, call.name.as_str()).as_deref() {
-        None | Some("allow") => {}
-        Some("deny") => {
+    let operator_policy = explicit_native_tool_policy(runtime, call.name.as_str());
+    let missing_store = operator_policy == NativeExplicitPolicy::MissingStore;
+    match operator_policy {
+        NativeExplicitPolicy::Policy(policy) if policy == "allow" => {}
+        NativeExplicitPolicy::Policy(policy) if policy == "deny" => {
             return Err(native_tool_denied(
                 format!("tool '{}' is denied by operator policy", call.name),
                 "policy_denied",
@@ -362,7 +491,7 @@ fn execute_native_tool_inner(
                 ),
             ));
         }
-        Some("require-approval") => {
+        NativeExplicitPolicy::Policy(policy) if policy == "require-approval" => {
             return Err(native_tool_denied(
                 format!("tool '{}' requires approval", call.name),
                 "approval_required",
@@ -376,7 +505,7 @@ fn execute_native_tool_inner(
                 ),
             ));
         }
-        Some(_) => {
+        NativeExplicitPolicy::Policy(_) => {
             return Err(native_tool_denied(
                 format!(
                     "tool '{}' has an unrecognized operator policy and is denied",
@@ -389,6 +518,42 @@ fn execute_native_tool_inner(
                 "none",
                 "Fix the tool_permissions row policy to allow, deny or require-approval.".to_string(),
             ));
+        }
+        NativeExplicitPolicy::Unavailable => {
+            return Err(native_tool_denied(
+                format!("tool '{}' could not verify the operator permission store and is denied", call.name),
+                "policy_denied", call.name.as_str(), Some(tier), Some(max_tier), "none",
+                "Inspect or repair the operator permission store using the supported configuration tools; unavailable policy is not permission.".to_string(),
+            ));
+        }
+        NativeExplicitPolicy::NoRow | NativeExplicitPolicy::MissingStore => {
+            match load_native_manifest_policy(runtime, call.name.as_str(), tier) {
+                NativeManifestPolicy::Allow if missing_store && tier > 0 => {
+                    // A missing database or table could have contained an
+                    // explicit per-tool denial. Do not silently restore a
+                    // privileged allow from the lower-priority manifest.
+                    return Err(native_tool_denied(
+                        format!("tool '{}' cannot verify a privileged allow because the operator permission store is missing", call.name),
+                        "policy_denied", call.name.as_str(), Some(tier), Some(max_tier), "none",
+                        "Restore or initialize the supported operator permission store before running privileged tools; do not broaden the global tier.".to_string(),
+                    ));
+                }
+                NativeManifestPolicy::Allow => {}
+                NativeManifestPolicy::Approval(reason) => {
+                    return Err(native_tool_denied(
+                        format!("tool '{}' requires approval: {reason}", call.name),
+                        "approval_required", call.name.as_str(), Some(tier), Some(max_tier), "operator_approval",
+                        format!("The operator must authorize this specific {} call under the current policy before it can run.", call.name),
+                    ));
+                }
+                NativeManifestPolicy::Invalid => {
+                    return Err(native_tool_denied(
+                        format!("tool '{}' cannot verify the persisted autonomy policy and is denied", call.name),
+                        "policy_denied", call.name.as_str(), Some(tier), Some(max_tier), "none",
+                        "Repair or migrate the persisted soul manifest using supported configuration tools; an invalid policy cannot grant authority.".to_string(),
+                    ));
+                }
+            }
         }
     }
     match call.name.as_str() {
@@ -1907,11 +2072,13 @@ mod tests {
     use std::fs::read_to_string;
 
     fn runtime_for(root: &std::path::Path) -> OperatorRuntime {
-        let config = crate::config::OperatorConfig::from_iter([
-            ("HOME", "/tmp"),
-            ("MEMPHIS_DATA_DIR", root.to_string_lossy().as_ref()),
-        ]);
-        OperatorRuntime { config }
+        // These older execution/telemetry fixtures intentionally exercise
+        // authorized synthetic exec and git, not implicit authorization.
+        // Keep their permission store under the fixture, never cwd's DB.
+        let runtime = policy_runtime(root);
+        set_tool_policy(&runtime, "memphis_exec", "allow");
+        set_tool_policy(&runtime, "memphis_git", "allow");
+        runtime
     }
 
     fn temp_root(name: &str) -> std::path::PathBuf {
@@ -1931,7 +2098,10 @@ mod tests {
         let db_path = root.join("memphis.db");
         let config = crate::config::OperatorConfig::from_iter([
             ("HOME", "/tmp"),
+            ("MEMPHIS_RUNTIME_ROOT", root.to_string_lossy().as_ref()),
             ("MEMPHIS_DATA_DIR", root.to_string_lossy().as_ref()),
+            // Fixture-only: provider status must not query an installed model.
+            ("OLLAMA_URL", "http://127.0.0.1:0"),
             (
                 "DATABASE_URL",
                 format!("file:{}", db_path.to_string_lossy()).as_str(),
@@ -1940,7 +2110,7 @@ mod tests {
         OperatorRuntime { config }
     }
 
-    fn set_tool_policy(runtime: &OperatorRuntime, tool: &str, policy: &str) {
+    fn create_tool_policy_store(runtime: &OperatorRuntime) -> rusqlite::Connection {
         let conn = crate::chat_session::open_sqlite_rw(&runtime.config.database_path)
             .expect("open runtime db");
         conn.execute_batch(
@@ -1951,6 +2121,11 @@ mod tests {
              );",
         )
         .expect("create tool_permissions");
+        conn
+    }
+
+    fn set_tool_policy(runtime: &OperatorRuntime, tool: &str, policy: &str) {
+        let conn = create_tool_policy_store(runtime);
         conn.execute(
             "INSERT INTO tool_permissions (tool_name, policy, updated_at)
              VALUES (?1, ?2, ?3)
@@ -1958,6 +2133,130 @@ mod tests {
             rusqlite::params![tool, policy, "2026-12-22T00:00:00Z"],
         )
         .expect("set tool policy");
+    }
+
+    fn fixture_manifest(mode: &str, rules: Value) -> Value {
+        json!({
+            "schemaVersion":1,"generatedAt":"2026-12-23T00:00:00Z",
+            "identity":{"agentName":"fixture","ownerName":"fixture","runtimeMode":"test","createdAt":"2026-12-23T00:00:00Z"},
+            "capabilities":{"tools":[],"chains":[],"channels":[],"providers":[],"rustBridge":false},
+            "boundaries":{"tier0":{"auth":"none","scope":"local"},"tier1":{"auth":"token","scope":"local"},"tier2":{"auth":"passphrase","scope":"sensitive"}},
+            "evolution":{"autoApproveReflections":false,"requirePassphraseForTier2":true,"snapshotBeforeEvolution":true},
+            "mode":mode,"trustRules":rules
+        })
+    }
+
+    fn write_policy_manifest(root: &std::path::Path, manifest: &Value) {
+        let config = root.join("config");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(config.join("soul-manifest.json"), manifest.to_string()).unwrap();
+    }
+
+    fn exec_marker_call(marker: &std::path::Path) -> ChatToolCall {
+        ChatToolCall { id: "fixture-effect".into(), name: "memphis_exec".into(),
+            arguments: json!({"command":format!("printf x > '{}'", marker.display())}) }
+    }
+
+    fn assert_native_gate(result: Result<(String, String), OperatorError>, expected_gate: &str) {
+        match result.unwrap_err() {
+            OperatorError::ToolDenied { gate, .. } => assert_eq!(gate, expected_gate),
+            other => panic!("expected structured denial, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn native_policy_modes_and_first_match_follow_gateway_with_conditional_rule_fail_closed() {
+        for (mode, expected) in [("full", [true,true,true]), ("quiet", [true,true,false]),
+            ("balanced", [true,false,false]), ("paranoid", [false,false,false])] {
+            let manifest = fixture_manifest(mode, json!([]));
+            for (tier, allowed) in expected.into_iter().enumerate() {
+                assert_eq!(matches!(native_manifest_policy(&manifest,None,"memphis_exec",tier as u8),NativeManifestPolicy::Allow),allowed);
+            }
+        }
+        let rules = json!([
+            {"tool":"*","autoApprove":false,"addedAt":"fixture"},
+            {"tool":"memphis_exec","autoApprove":true,"addedAt":"fixture"}
+        ]);
+        assert!(matches!(native_manifest_policy(&fixture_manifest("full",rules),None,"memphis_exec",2),NativeManifestPolicy::Approval(_)));
+        let allow = fixture_manifest("paranoid",json!([{"tool":"memphis_exec","autoApprove":true,"addedAt":"fixture"}]));
+        assert_eq!(native_manifest_policy(&allow,None,"memphis_exec",2),NativeManifestPolicy::Allow);
+        let conditional = fixture_manifest("full",json!([{"tool":"memphis_exec","autoApprove":true,"condition":{"scope":"fixture"},"addedAt":"fixture"}]));
+        assert_eq!(native_manifest_policy(&conditional,None,"memphis_exec",2),NativeManifestPolicy::Approval("conditional trust rule is not evaluated natively"));
+        let balanced = fixture_manifest("balanced",json!([]));
+        assert_eq!(native_manifest_policy(&balanced,Some("full"),"memphis_exec",2),NativeManifestPolicy::Allow);
+        assert!(matches!(native_manifest_policy(&balanced,Some("invalid"),"memphis_exec",2),NativeManifestPolicy::Approval(_)));
+        assert_eq!(native_manifest_policy(&fixture_manifest("unknown",json!([])),None,"memphis_exec",2),NativeManifestPolicy::Invalid);
+        let mut future = fixture_manifest("full",json!([])); future["schemaVersion"] = json!(2);
+        assert_eq!(native_manifest_policy(&future,None,"memphis_exec",2),NativeManifestPolicy::Invalid);
+        let corrupt = fixture_manifest("full",json!([{"tool":"memphis_exec","autoApprove":"yes","addedAt":"fixture"}]));
+        assert_eq!(native_manifest_policy(&corrupt,None,"memphis_exec",2),NativeManifestPolicy::Invalid);
+    }
+
+    #[test]
+    fn missing_native_policy_store_never_grants_privileged_execution() {
+        let root = temp_root("policy-missing-store");
+        let runtime = policy_runtime(&root);
+        let marker = root.join("must-not-exist");
+        let call = exec_marker_call(&marker);
+        assert_native_gate(execute_native_tool(&runtime,&call,2), "approval_required");
+        // Even a valid full/allow manifest cannot replace a missing higher-
+        // priority explicit store, which could have held a tool denial.
+        write_policy_manifest(&root,&fixture_manifest("full",json!([])));
+        assert_native_gate(execute_native_tool(&runtime,&call,2), "policy_denied");
+        assert!(!marker.exists());
+        let db = crate::chat_session::open_sqlite_rw(&runtime.config.database_path).unwrap();
+        db.execute_batch("CREATE TABLE fixture_unrelated (value TEXT)").unwrap();
+        drop(db);
+        assert_native_gate(execute_native_tool(&runtime,&call,2), "policy_denied");
+        assert!(!marker.exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn intact_policy_store_applies_persisted_mode_and_refreshes_policy_before_each_call() {
+        let root = temp_root("policy-mode-refresh");
+        let runtime = policy_runtime(&root);
+        drop(create_tool_policy_store(&runtime));
+        let marker = root.join("must-not-exist");
+        let exec = exec_marker_call(&marker);
+        write_policy_manifest(&root,&fixture_manifest("balanced",json!([])));
+        assert_native_gate(execute_native_tool(&runtime,&exec,2), "approval_required");
+        // Tier 0 read-only validation must remain reachable under balanced;
+        // deliberately omit a required query so no model or storage read runs.
+        let recall = ChatToolCall { id:"read-fixture".into(), name:"memphis_recall".into(), arguments:json!({}) };
+        let result = execute_native_tool(&runtime,&recall,2);
+        assert!(matches!(result,Err(OperatorError::Message(_))), "authorized read reaches known argument validation");
+        write_policy_manifest(&root,&fixture_manifest("paranoid",json!([])));
+        assert_native_gate(execute_native_tool(&runtime,&recall,2), "approval_required");
+        write_policy_manifest(&root,&fixture_manifest("full",json!([{"tool":"memphis_exec","autoApprove":false,"addedAt":"fixture"}])));
+        assert_native_gate(execute_native_tool(&runtime,&exec,2), "approval_required");
+        assert!(!marker.exists());
+        // A valid explicit operator grant still wins over lower-priority
+        // mode/trust rules, and the next invocation rechecks the SQLite row.
+        set_tool_policy(&runtime,"memphis_recall","allow");
+        write_policy_manifest(&root,&fixture_manifest("paranoid",json!([])));
+        assert!(matches!(execute_native_tool(&runtime,&recall,2),Err(OperatorError::Message(_))));
+        set_tool_policy(&runtime,"memphis_recall","deny");
+        assert_native_gate(execute_native_tool(&runtime,&recall,2),"policy_denied");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn malformed_native_policy_state_fails_closed_without_tool_effects() {
+        let root = temp_root("policy-corrupt-state");
+        let runtime = policy_runtime(&root);
+        let marker = root.join("must-not-exist");
+        let call = exec_marker_call(&marker);
+        drop(create_tool_policy_store(&runtime));
+        write_policy_manifest(&root,&json!({"schemaVersion":1,"mode":"full"}));
+        assert_native_gate(execute_native_tool(&runtime,&call,2), "policy_denied");
+        write_policy_manifest(&root,&fixture_manifest("full",json!([])));
+        let db = crate::chat_session::open_sqlite_rw(&runtime.config.database_path).unwrap();
+        db.execute_batch("DROP TABLE tool_permissions; CREATE TABLE tool_permissions(tool_name TEXT,policy TEXT); INSERT INTO tool_permissions VALUES ('memphis_exec','allow'),('memphis_exec','deny');").unwrap();
+        drop(db);
+        assert_native_gate(execute_native_tool(&runtime,&call,2), "policy_denied");
+        assert!(!marker.exists());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

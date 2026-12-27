@@ -85,6 +85,10 @@ export async function handleMessage(
     // reply correctly (otherwise the bare LlmClient is opaque and the
     // stamp falls back to "provider/unknown").
     providerLabel: config.providerLabel,
+    offlineFallback: config.offlineFallback,
+    offlineSystemPrompt: [config.systemPrompt, message.systemPromptAppend]
+      .filter(Boolean)
+      .join('\n\n'),
     model: config.modelLabel,
     memory: config.memory,
     memoryUserId: conversation.actorId,

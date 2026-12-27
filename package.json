@@ -19,7 +19,15 @@
     "scripts/backup-db-snapshot.mjs",
     "crates/memphis-napi/index.node",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "scripts/recovery-auth.mjs",
+    "scripts/recovery-lock.mjs",
+    "scripts/recovery-format.mjs",
+    "scripts/recovery-archive.mjs",
+    "scripts/recovery-soul-policy.mjs",
+    "scripts/recovery-retention.mjs",
+    "scripts/recovery-network.mjs",
+    "scripts/scheduled-backup-runner.mjs"
   ],
   "publishConfig": {
     "registry": "https://npm.pkg.github.com"
@@ -56,7 +64,7 @@
     "ops:chain-fixture": "tsx scripts/regenerate-chain-invariant-fixture.mts",
     "prepack": "npm run build:release",
     "pack:dry-run": "npm pack --dry-run",
-    "predev": "node -e \"try{require('fs').accessSync('crates/memphis-napi/index.node')}catch{console.log('\\n  .node binary missing — building Rust crates...\\n');require('child_process').execSync('npm run build:rust',{stdio:'inherit'})}\"",
+    "predev": "node -e \"try{require('fs').accessSync('crates/memphis-napi/index.node')}catch{console.log('\\n  .node binary missing \u2014 building Rust crates...\\n');require('child_process').execSync('npm run build:rust',{stdio:'inherit'})}\"",
     "dev": "tsx src/index.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "lint": "eslint .",
@@ -218,6 +226,7 @@
     "onnxruntime-node": "^1.21.0",
     "pino": "^10.3.1",
     "prompts": "^2.4.2",
+    "tar": "^7.5.21",
     "yaml": "^2.8.2",
     "zod": "^4.6.7"
   },

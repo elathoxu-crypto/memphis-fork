@@ -17,6 +17,8 @@ export const GPT56_SOL_MODEL = 'gpt-5.6-sol';
 export const GPT56_SOL_MAX_PRESET = 'gpt-5.6-sol-max';
 export const GPT61_SOL_MODEL = 'gpt-6.1-sol';
 export const GPT61_SOL_MAX_PRESET = 'gpt-6.1-sol-max';
+export const GPT6_LUNA_MODEL = 'gpt-6-luna';
+export const GPT6_LUNA_LOW_PRESET = 'gpt-6-luna-low';
 export const CODEX_SUPPORTED_MODEL_PRESETS = [
   DEFAULT_CODEX_MODEL,
   'gpt-6-astra',
@@ -24,6 +26,8 @@ export const CODEX_SUPPORTED_MODEL_PRESETS = [
   GPT56_SOL_MODEL,
   GPT61_SOL_MAX_PRESET,
   GPT61_SOL_MODEL,
+  GPT6_LUNA_LOW_PRESET,
+  GPT6_LUNA_MODEL,
 ] as const;
 
 const ERROR_MESSAGES = {
@@ -32,6 +36,10 @@ const ERROR_MESSAGES = {
   CODEX_TURN_FAILED: 'The OpenAI Codex request failed. Check account usage and retry.',
   CODEX_NO_CREDITS:
     'The OpenAI Codex account has no remaining ChatGPT workspace credits. Refill credits, then retry.',
+  CODEX_NO_CREDITS_PREFLIGHT:
+    'The OpenAI Codex account reported exhausted credits before the model turn started.',
+  CODEX_NETWORK_UNAVAILABLE_BEFORE_RESULT:
+    'The OpenAI Codex connection failed before a model result was received.',
   CODEX_TIMEOUT: 'The OpenAI Codex request timed out.',
   CODEX_CANCELLED: 'The OpenAI Codex request was cancelled.',
   CODEX_PROTOCOL_ERROR: 'The OpenAI Codex bridge received an invalid response.',
@@ -40,15 +48,37 @@ const ERROR_MESSAGES = {
 } as const;
 
 export class CodexProviderError extends Error {
-  constructor(public readonly code: keyof typeof ERROR_MESSAGES) {
+  constructor(
+    public readonly code: keyof typeof ERROR_MESSAGES,
+    public readonly safeForLocalFallback = false,
+  ) {
     super(ERROR_MESSAGES[code]);
     this.name = 'CodexProviderError';
   }
 }
 
+/** Public reason comes from our closed table, not a mutable Error.message. */
+export function codexPublicFailure(error: unknown): { code: string; message: string } | undefined {
+  if (!(error instanceof CodexProviderError) || !Object.hasOwn(ERROR_MESSAGES, error.code))
+    return undefined;
+  return { code: error.code, message: ERROR_MESSAGES[error.code] };
+}
+
+export type CodexLocalFallbackReason = 'account-credits-exhausted' | 'transport-unavailable';
+
+/** Only the bridge's positively classified, pre-result failures are eligible. */
+export function codexLocalFallbackReason(error: unknown): CodexLocalFallbackReason | undefined {
+  if (!(error instanceof CodexProviderError) || !error.safeForLocalFallback) return undefined;
+  if (error.code === 'CODEX_NO_CREDITS' || error.code === 'CODEX_NO_CREDITS_PREFLIGHT') {
+    return 'account-credits-exhausted';
+  }
+  if (error.code === 'CODEX_NETWORK_UNAVAILABLE_BEFORE_RESULT') return 'transport-unavailable';
+  return undefined;
+}
+
 export function resolveCodexModel(model = DEFAULT_CODEX_MODEL): {
   model: string;
-  effort?: 'max';
+  effort?: 'max' | 'low';
 } {
   const requested = model.trim();
   const normalized = requested.toLowerCase();
@@ -67,6 +97,11 @@ export function resolveCodexModel(model = DEFAULT_CODEX_MODEL): {
     return { model: GPT61_SOL_MODEL, effort: 'max' };
   }
   if (normalized === GPT61_SOL_MODEL) return { model: GPT61_SOL_MODEL };
+  // Luna Low is an economical preset, not a separate provider model id.
+  if ([GPT6_LUNA_LOW_PRESET, `${GPT6_LUNA_MODEL} low`].includes(normalized)) {
+    return { model: GPT6_LUNA_MODEL, effort: 'low' };
+  }
+  if (normalized === GPT6_LUNA_MODEL) return { model: GPT6_LUNA_MODEL };
   return { model: requested };
 }
 
@@ -106,8 +141,11 @@ let catalogCache: CatalogCacheEntry | undefined;
 export function readAccountModelCatalog(
   rawEnv: NodeJS.ProcessEnv,
 ): CodexAccountModel[] | undefined {
-  const codexHome = rawEnv.CODEX_HOME?.trim() || join(rawEnv.HOME ?? '', '.codex');
+  const home = rawEnv.HOME?.trim();
+  const codexHome = rawEnv.CODEX_HOME?.trim() || (home ? join(home, '.codex') : undefined);
   if (!codexHome) return undefined;
+  // Do not fall back to another client/originator's catalog: its identity
+  // and effective account grant may differ even in the same CODEX_HOME.
   const path = join(codexHome, 'models_cache.json');
   let fingerprint: string;
   try {
@@ -134,13 +172,19 @@ export function readAccountModelCatalog(
       const pool = record.context_window;
       const percent = record.effective_context_window_percent;
       let accountContextWindow: number | undefined;
-      if (typeof pool === 'number' && Number.isFinite(pool) && pool > 0) {
+      if (typeof pool === 'number' && Number.isSafeInteger(pool) && pool > 0) {
+        // Missing share was supported by older catalogs. An explicitly bad
+        // share is unknown, and a positive share can never widen the pool.
         const share =
-          typeof percent === 'number' && Number.isFinite(percent) && percent > 0
-            ? percent / 100
-            : 1;
-        const effective = Math.floor(pool * share);
-        accountContextWindow = effective > 0 ? effective : undefined;
+          percent === undefined
+            ? 1
+            : typeof percent === 'number' && Number.isFinite(percent) && percent > 0
+              ? Math.min(percent, 100) / 100
+              : undefined;
+        if (share !== undefined) {
+          const effective = Math.floor(pool * share);
+          accountContextWindow = effective > 0 ? effective : undefined;
+        }
       }
       return [
         {
@@ -181,7 +225,8 @@ export function readAccountContextWindow(
   rawEnv: NodeJS.ProcessEnv,
   model: string,
 ): number | undefined {
-  return readAccountModelCatalog(rawEnv)?.find((entry) => entry.slug === model)
+  const slug = resolveCodexModel(model).model;
+  return readAccountModelCatalog(rawEnv)?.find((entry) => entry.slug === slug)
     ?.accountContextWindow;
 }
 
@@ -231,6 +276,35 @@ function object(value: unknown): Json {
     throw new CodexProviderError('CODEX_PROTOCOL_ERROR');
   }
   return value as Json;
+}
+
+function optionalObject(value: unknown): Json | undefined {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? (value as Json)
+    : undefined;
+}
+
+/**
+ * The installed app-server protocol exposes structured connection failures
+ * separately from mid-stream disconnections and ambiguous retry exhaustion.
+ * A null upstream status is required; HTTP/auth/policy errors are not an
+ * offline failover signal. Never interpret arbitrary error text.
+ */
+function isNoStatusConnectionFailure(info: unknown): boolean {
+  const descriptor = optionalObject(info);
+  if (!descriptor || Object.keys(descriptor).length !== 1) return false;
+  const connection = optionalObject(
+    descriptor.httpConnectionFailed ?? descriptor.responseStreamConnectionFailed,
+  );
+  return connection?.httpStatusCode === null && Object.keys(connection).length === 1;
+}
+
+function hasNoModelItems(turn: Json): boolean {
+  return (
+    (turn.itemsView === undefined || turn.itemsView === 'full') &&
+    Array.isArray(turn.items) &&
+    turn.items.every((item) => optionalObject(item)?.type === 'userMessage')
+  );
 }
 
 function childEnvironment(rawEnv: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
@@ -346,6 +420,7 @@ export async function runCodexChat(
     let completedText = '';
     // Account truth from the server, never inferred from a failed turn.
     let creditsExhausted = false;
+    let observedModelActivity = false;
     // A tool call is handed back to Memphis, but the server reports usage and
     // the account context window right AFTER it. Settling immediately would
     // drop both, so the hand-off waits for a short idle window.
@@ -366,10 +441,10 @@ export async function runCodexChat(
     });
     // A process can fail while an initialization RPC is still in flight.
     void done.catch(() => {});
-    const fail = (code: keyof typeof ERROR_MESSAGES) => {
+    const fail = (code: keyof typeof ERROR_MESSAGES, safeForLocalFallback = false) => {
       if (settled) return;
       settled = true;
-      const error = new CodexProviderError(code);
+      const error = new CodexProviderError(code, safeForLocalFallback);
       for (const p of pending.values()) p.reject(error);
       pending.clear();
       rejectDone(error);
@@ -463,6 +538,12 @@ export async function runCodexChat(
           }
           const params = object(message.params ?? {});
           if (params.threadId && threadId && params.threadId !== threadId) continue;
+          // An item event of any kind other than the original user message
+          // is evidence that the remote turn may have started doing work.
+          // In particular, even a text-free tool request disallows replay.
+          if (typeof message.method === 'string' && message.method.startsWith('item/')) {
+            if (optionalObject(params.item)?.type !== 'userMessage') observedModelActivity = true;
+          }
           if (message.method === 'item/tool/call' && message.id !== undefined) {
             const name = params.tool;
             const id = params.callId;
@@ -505,6 +586,9 @@ export async function runCodexChat(
             }
           } else if (message.method === 'thread/tokenUsage/updated') {
             const usage = object(object(params.tokenUsage).last);
+            // Even input-only usage proves the provider processed a request.
+            // Its unobserved outcome is not safe to replay.
+            observedModelActivity = true;
             if (
               ['inputTokens', 'outputTokens', 'totalTokens'].every(
                 (key) => typeof usage[key] === 'number' && Number.isFinite(usage[key]),
@@ -524,7 +608,37 @@ export async function runCodexChat(
             const turn = object(params.turn);
             if (turn.status === 'completed') finish();
             else if (turn.status === 'interrupted') fail('CODEX_CANCELLED');
-            else fail(creditsExhausted ? 'CODEX_NO_CREDITS' : 'CODEX_TURN_FAILED');
+            else {
+              const info = optionalObject(turn.error)?.codexErrorInfo;
+              const noModelResult =
+                !observedModelActivity &&
+                hasNoModelItems(turn) &&
+                !text &&
+                !completedText &&
+                !pendingToolCalls;
+              // Account credits are necessary but cannot override explicit
+              // policy or authentication denial. Keep legacy diagnosis for
+              // ambiguous no-credits errors without authorizing replay.
+              if (creditsExhausted) {
+                const creditsDenial =
+                  info === 'other' ||
+                  info === 'usageLimitExceeded' ||
+                  info === 'rateLimitExceeded' ||
+                  info === 'sessionBudgetExceeded';
+                fail(
+                  'CODEX_NO_CREDITS',
+                  turn.status === 'failed' && noModelResult && creditsDenial,
+                );
+              } else if (
+                turn.status === 'failed' &&
+                noModelResult &&
+                isNoStatusConnectionFailure(info)
+              ) {
+                fail('CODEX_NETWORK_UNAVAILABLE_BEFORE_RESULT', true);
+              } else {
+                fail('CODEX_TURN_FAILED');
+              }
+            }
           }
         } catch {
           fail('CODEX_PROTOCOL_ERROR');
@@ -548,6 +662,7 @@ export async function runCodexChat(
           .filter((key) => key !== '_default')
           .map((key) => [key, { enabled: false }]),
       );
+    if (creditsExhausted) throw new CodexProviderError('CODEX_NO_CREDITS_PREFLIGHT', true);
     const thread = await rpc('thread/start', {
       model: selected.model,
       modelProvider: 'openai',
@@ -579,6 +694,7 @@ export async function runCodexChat(
     const id = object(thread.thread).id;
     if (typeof id !== 'string') throw new CodexProviderError('CODEX_PROTOCOL_ERROR');
     threadId = id;
+    if (creditsExhausted) throw new CodexProviderError('CODEX_NO_CREDITS_PREFLIGHT', true);
     await rpc('turn/start', {
       threadId,
       model: selected.model,

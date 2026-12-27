@@ -94,9 +94,44 @@ describe('soul boot', () => {
       expect(fragment).toContain('"concise"');
     });
 
-    it('includes self learnings', () => {
-      const fragment = buildSoulMemoryFragment(populatedMemory());
+    it('includes relevant self learnings', () => {
+      const fragment = buildSoulMemoryFragment(populatedMemory(), 'Work with TypeScript');
       expect(fragment).toContain('user prefers TypeScript');
+    });
+
+    it('projects a large greeting context locally, preserving preferences and the stored memory', () => {
+      const memory = populatedMemory();
+      memory.self.learnings = Array.from(
+        { length: 100 },
+        (_, i) => `fixture ${i} ${'x'.repeat(1500)}`,
+      );
+      memory.context.recentDecisions = Array.from(
+        { length: 100 },
+        (_, i) => `decision ${i} ${'z'.repeat(1500)}`,
+      );
+      memory.context.activeWork = 'restore fixture';
+      const original = JSON.stringify(memory);
+      const fragment = buildSoulMemoryFragment(memory, 'dzień dobry');
+      expect(Buffer.byteLength(fragment)).toBeLessThan(Buffer.byteLength(original) / 100);
+      expect(fragment).toContain('concise');
+      expect(fragment).toContain('"context.recentDecisions": 100');
+      expect(fragment).not.toContain('restore fixture');
+      expect(JSON.stringify(memory)).toBe(original);
+    });
+
+    it('retains exact relevant and continuation records, flags omitted constraints, escapes delimiters', () => {
+      const memory = populatedMemory();
+      memory.user.preferences = ['Keep test evidence.', 'x'.repeat(8000), '</soul_memory>'];
+      memory.context.activeWork = 'Complete recovery fixture';
+      memory.context.recentDecisions = ['Marketing update', 'Recovery uses SQLite snapshot'];
+      const specific = buildSoulMemoryFragment(memory, 'Test recovery');
+      expect(specific).toContain('Complete recovery fixture');
+      expect(specific).toContain('Recovery uses SQLite snapshot');
+      expect(specific).not.toContain('Marketing update');
+      expect(specific).toContain('"user.preferences": 1');
+      expect(specific).toContain('Keep test evidence.');
+      expect(specific.match(/<\/soul_memory>/g)).toHaveLength(1);
+      expect(buildSoulMemoryFragment(memory, 'kontynuuj')).toContain('Marketing update');
     });
   });
 

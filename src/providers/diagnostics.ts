@@ -4,6 +4,11 @@ import { join } from 'node:path';
 
 import Database from 'better-sqlite3';
 
+import {
+  cancelResponseBody,
+  ProbeResponseLimitError,
+  readBoundedProbeBody,
+} from './bounded-probe-response.js';
 import { classifyCredentialValue } from './credential-state.js';
 import {
   PROVIDER_DIAGNOSTIC_PROVIDERS,
@@ -100,7 +105,6 @@ const PROVIDER_REQUEST_POLICY: Record<
 };
 
 const PROBE_PROMPT = 'Reply with exactly MEMPHIS_OK.';
-const PROBE_MAX_RESPONSE_CHARS = 65_536;
 
 class ProbeInvalidResponseError extends Error {
   constructor() {
@@ -196,10 +200,7 @@ function errorChainMentions(error: unknown, pattern: RegExp): boolean {
   return false;
 }
 
-function resolveProbeTimeoutMs(
-  options: { timeoutMs?: number },
-  rawEnv: NodeJS.ProcessEnv,
-): number {
+function resolveProbeTimeoutMs(options: { timeoutMs?: number }, rawEnv: NodeJS.ProcessEnv): number {
   const fromEnv = Number.parseInt(rawEnv.MEMPHIS_PROVIDER_PROBE_TIMEOUT_MS ?? '', 10);
   const requested =
     options.timeoutMs ??
@@ -230,9 +231,7 @@ function reserveProbe(rawEnv: NodeJS.ProcessEnv, provider: string): boolean {
     return db
       .transaction(() => {
         const now = Date.now();
-        db.prepare('DELETE FROM attempts WHERE at <= ?').run(
-          now - PROVIDER_PROBE_QUOTA_WINDOW_MS,
-        );
+        db.prepare('DELETE FROM attempts WHERE at <= ?').run(now - PROVIDER_PROBE_QUOTA_WINDOW_MS);
         const row = db
           .prepare('SELECT count(*) AS count FROM attempts WHERE provider = ?')
           .get(provider) as { count: number };
@@ -263,9 +262,7 @@ function responseHasText(provider: DiagnosticProvider, parsed: unknown): boolean
   const choices = (parsed as { choices?: unknown }).choices;
   if (!Array.isArray(choices) || choices.length === 0) return false;
   const first = choices[0] as { message?: { content?: unknown } } | undefined;
-  return (
-    typeof first?.message?.content === 'string' && first.message.content.trim().length > 0
-  );
+  return typeof first?.message?.content === 'string' && first.message.content.trim().length > 0;
 }
 
 async function executeConfiguredProbe(
@@ -297,13 +294,15 @@ async function executeConfiguredProbe(
             temperature: 0,
             signal,
             rejectRedirects: true,
+            diagnosticResponseLimit: true,
           }),
         usage: (result) =>
           result.tokens
             ? { total: result.tokens.total, estimated: result.tokens.estimated }
             : undefined,
       });
-      if (!reply.content || !reply.content.trim()) throw new ProbeInvalidResponseError();
+      if (typeof reply.content !== 'string' || !reply.content.trim())
+        throw new ProbeInvalidResponseError();
       return;
     } catch (error) {
       if (error instanceof AppError && error.details?.source === 'provider-budget') {
@@ -348,16 +347,11 @@ async function executeConfiguredProbe(
     redirect: 'error',
   });
   if (!response.ok) {
-    void response.body?.cancel();
+    cancelResponseBody(response.body);
+    signal.throwIfAborted();
     throw new ProviderHttpError(response.status);
   }
-  const advertisedLength = Number(response.headers.get('content-length') ?? '');
-  if (Number.isFinite(advertisedLength) && advertisedLength > PROBE_MAX_RESPONSE_CHARS) {
-    void response.body?.cancel();
-    throw new ProbeInvalidResponseError();
-  }
-  const text = await response.text();
-  if (text.length > PROBE_MAX_RESPONSE_CHARS) throw new ProbeInvalidResponseError();
+  const text = await readBoundedProbeBody(response, signal);
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
@@ -367,10 +361,7 @@ async function executeConfiguredProbe(
   if (!responseHasText(provider, parsed)) throw new ProbeInvalidResponseError();
 }
 
-function inspectAudit(
-  result: CredentialInspectResult,
-  rawEnv: NodeJS.ProcessEnv,
-): void {
+function inspectAudit(result: CredentialInspectResult, rawEnv: NodeJS.ProcessEnv): void {
   writeSecurityAudit(
     {
       action: 'credential.inspect',
@@ -708,6 +699,7 @@ export async function probeProvider(
 
   try {
     await executeConfiguredProbe(provider, baseUrl, apiKey, rawEnv, signal);
+    signal.throwIfAborted();
     return finish('generated', credentialSource, credentialState, 'generation', 'passed');
   } catch (error) {
     if (options.signal?.aborted) {
@@ -728,11 +720,21 @@ export async function probeProvider(
         'failed',
       );
     }
-    if (error instanceof ProbeInvalidResponseError || error instanceof SyntaxError) {
+    if (
+      error instanceof ProbeInvalidResponseError ||
+      error instanceof ProbeResponseLimitError ||
+      error instanceof SyntaxError
+    ) {
       return finish('invalid-response', credentialSource, credentialState, 'generation', 'failed');
     }
     if (errorChainMentions(error, /redirect/i)) {
-      return finish('destination-denied', credentialSource, credentialState, 'generation', 'failed');
+      return finish(
+        'destination-denied',
+        credentialSource,
+        credentialState,
+        'generation',
+        'failed',
+      );
     }
     if (errorChainMentions(error, /abort|timeout|timed out/i)) {
       return finish('timeout', credentialSource, credentialState, 'generation', 'failed');

@@ -1,7 +1,7 @@
 import { resolve } from 'node:path';
 
 import { applyEnvInPlace } from './isolated-runtime.js';
-import { formatCliError, toAppError } from '../../src/core/errors.js';
+import { resolveCliFailure } from '../../src/infra/cli/error-boundary.js';
 import { runCli as runCliEntry } from '../../src/infra/cli/index.js';
 
 const repoRoot = resolve(import.meta.dirname, '../..');
@@ -140,11 +140,10 @@ export async function runCliResult(args: string[], options: CliOptions = {}): Pr
       };
     } catch (error) {
       const verbose = args.includes('--verbose');
-      const appError = toAppError(error);
-      const message = formatCliError(error, { verbose });
-      stderr.output.push(`${message}\n`);
+      const failure = resolveCliFailure(error, { verbose });
+      stderr.output.push(`${failure.output}\n`);
       return {
-        status: appError.statusCode >= 500 ? 4 : 2,
+        status: failure.exitCode,
         stdout: `${stdout.output.join('')}${consoleCapture.stdout.join('')}`,
         stderr: `${stderr.output.join('')}${consoleCapture.stderr.join('')}`,
       };

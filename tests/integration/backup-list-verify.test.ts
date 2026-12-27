@@ -1,21 +1,12 @@
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import {
-  createBackup,
-  verifyAllBackups,
-} from '../../src/infra/cli/commands/backup.js';
+import { createBackup, verifyAllBackups } from '../../src/infra/cli/commands/backup.js';
 import { resetInstallRootMemoForTests } from '../../src/infra/runtime/install-root.js';
+import { writeBackupChain } from '../helpers/backup-chain.js';
 
 interface TestEnv {
   memphisRoot: string;
@@ -28,21 +19,13 @@ function setup(): TestEnv {
   const backupRoot = join(memphisRoot, 'backups');
   mkdirSync(join(memphisRoot, 'chains', 'journal'), { recursive: true });
   mkdirSync(join(memphisRoot, 'vault'), { recursive: true });
-  writeFileSync(
-    join(memphisRoot, 'chains', 'journal', '000001.json'),
-    JSON.stringify({ index: 1, content: 'genesis' }),
-    'utf8',
-  );
+  writeBackupChain(memphisRoot);
   writeFileSync(
     join(memphisRoot, 'vault', 'state.json'),
     JSON.stringify({ encryptedMasterKey: 'opaque-blob' }),
     'utf8',
   );
-  writeFileSync(
-    join(memphisRoot, '.env'),
-    'MEMPHIS_VAULT_PEPPER=originalPepper123456\n',
-    'utf8',
-  );
+  writeFileSync(join(memphisRoot, '.env'), 'MEMPHIS_VAULT_PEPPER=originalPepper123456\n', 'utf8');
   writeFileSync(
     join(memphisRoot, 'package.json'),
     JSON.stringify({ name: '@memphis-chains/memphis', version: '0.0.0-test' }),

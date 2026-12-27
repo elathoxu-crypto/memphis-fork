@@ -1,0 +1,668 @@
+<!DOCTYPE html>
+<html lang="pl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ASSETTO CORSA · Memphis Telemetry</title>
+<style>
+:root{
+  --carbon:#08090b; --panel:#111419; --panel2:#161a20; --edge:#232830; --edge2:#2f3540;
+  --txt:#e7eaef; --mut:#79818d; --dim:#4d545e;
+  --red:#ff3b30; --amb:#ffb020; --grn:#3ddc84; --blu:#4aa8ff; --vio:#b07cff; --wht:#ffffff;
+  --mono:"JetBrainsMono Nerd Font","JetBrains Mono","Liberation Mono",ui-monospace,monospace;
+  --sans:"Liberation Sans","Noto Sans",system-ui,sans-serif;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%}
+body{background:
+    radial-gradient(1200px 700px at 50% -10%, #14181f 0%, transparent 60%),
+    linear-gradient(180deg,#0b0d11 0%,#06070a 100%);
+  color:var(--txt);font-family:var(--sans);font-size:13px;overflow:hidden;
+  -webkit-font-smoothing:antialiased}
+body::before{content:"";position:fixed;inset:0;pointer-events:none;z-index:50;opacity:.35;
+  background:repeating-linear-gradient(0deg,rgba(255,255,255,.022) 0 1px,transparent 1px 3px)}
+.lbl{font-size:9px;letter-spacing:.22em;text-transform:uppercase;color:var(--mut);font-weight:600}
+.num{font-family:var(--mono);font-variant-numeric:tabular-nums}
+.panel{background:linear-gradient(180deg,var(--panel2) 0%,var(--panel) 100%);
+  border:1px solid var(--edge);border-radius:4px;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.045),0 8px 22px -18px #000}
+.panel>.hd{display:flex;align-items:center;justify-content:space-between;gap:8px;
+  padding:7px 10px;border-bottom:1px solid var(--edge);background:rgba(255,255,255,.02)}
+.panel>.hd .lbl{color:var(--mut)}
+.panel>.bd{padding:10px}
+.row{display:flex;align-items:baseline;justify-content:space-between;gap:10px;padding:3px 0}
+.row .k{font-size:10px;letter-spacing:.12em;color:var(--mut);text-transform:uppercase}
+.row .v{font-family:var(--mono);font-size:12px;color:var(--txt)}
+.hr{height:1px;background:var(--edge);margin:8px 0}
+
+/* --- top bar --- */
+.topbar{display:flex;align-items:center;gap:14px;padding:8px 14px;border-bottom:1px solid var(--edge);
+  background:linear-gradient(180deg,#14181f,#0d1014)}
+.brand{display:flex;align-items:baseline;gap:10px}
+.brand h1{font-size:15px;letter-spacing:.30em;font-weight:700;color:var(--wht);text-transform:uppercase}
+.brand .sub{font-size:9px;letter-spacing:.26em;color:var(--mut);text-transform:uppercase}
+.chip{font-family:var(--mono);font-size:10px;padding:3px 8px;border-radius:3px;
+  border:1px solid var(--edge2);color:var(--mut);letter-spacing:.06em}
+.chip.on{color:var(--grn);border-color:rgba(61,220,132,.45);background:rgba(61,220,132,.08)}
+.chip.warn{color:var(--amb);border-color:rgba(255,176,32,.45);background:rgba(255,176,32,.08)}
+.chip.bad{color:var(--red);border-color:rgba(255,59,48,.45);background:rgba(255,59,48,.10)}
+.spacer{flex:1}
+button{font-family:var(--sans);font-size:10px;letter-spacing:.18em;text-transform:uppercase;
+  background:#1a1f26;color:var(--txt);border:1px solid var(--edge2);border-radius:3px;padding:5px 11px;cursor:pointer}
+button:hover{border-color:var(--mut);background:#222833}
+button.pri{color:#0b0d11;background:var(--txt);border-color:var(--txt);font-weight:700}
+button.pri:hover{background:#fff}
+input{font-family:var(--mono);font-size:11px;background:#0b0e12;color:var(--txt);
+  border:1px solid var(--edge2);border-radius:3px;padding:4px 8px;width:190px}
+
+/* --- cockpit grid --- */
+.cockpit{display:grid;grid-template-columns:290px minmax(420px,1fr) 300px;gap:10px;padding:10px;
+  height:calc(100vh - 41px);overflow:hidden}
+.col{display:flex;flex-direction:column;gap:10px;min-height:0}
+.col.scroll{overflow:hidden}
+
+/* --- centre stack --- */
+.centre{display:flex;flex-direction:column;gap:10px;align-items:stretch;justify-content:flex-start}
+.gauges{display:grid;grid-template-columns:1fr 132px 1fr;gap:10px;align-items:center}
+.tachbox{display:flex;flex-direction:column;align-items:center;justify-content:center;padding:4px}
+.tach{width:100%;max-width:340px;height:auto;display:block}
+.gearbox{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;
+  border:1px solid var(--edge);border-radius:4px;background:linear-gradient(180deg,#151920,#0e1116);
+  padding:10px 6px;height:150px;justify-content:center}
+.gear{font-family:var(--mono);font-size:56px;font-weight:700;line-height:.9;color:var(--wht);
+  text-shadow:0 0 18px rgba(255,255,255,.25)}
+.gear.red{color:var(--red);text-shadow:0 0 20px rgba(255,59,48,.5)}
+.gearcap{font-size:8px;letter-spacing:.2em;color:var(--mut)}
+.shift{display:flex;gap:3px;margin-top:2px}
+.shift i{width:8px;height:4px;background:#232830;border-radius:1px;display:block}
+.shift i.lit{background:var(--amb)}
+.shift i.lit.hot{background:var(--red)}
+
+.bigread{display:flex;flex-direction:column;align-items:center;gap:2px}
+.bigread .n{font-family:var(--mono);font-size:38px;font-weight:700;color:var(--wht);line-height:1}
+.bigread .u{font-size:9px;letter-spacing:.24em;color:var(--mut)}
+
+/* --- bars --- */
+.bar{height:7px;background:#0c0f13;border:1px solid var(--edge);border-radius:2px;overflow:hidden}
+.bar>i{display:block;height:100%;background:var(--grn);transition:width .25s ease}
+.bar>i.amb{background:var(--amb)} .bar>i.red{background:var(--red)} .bar>i.blu{background:var(--blu)}
+.deltabar{position:relative;height:16px;background:#0c0f13;border:1px solid var(--edge);border-radius:2px;overflow:hidden}
+.deltabar .mid{position:absolute;left:50%;top:0;bottom:0;width:1px;background:var(--edge2)}
+.deltabar>i{position:absolute;top:2px;bottom:2px;background:var(--blu);border-radius:1px}
+.deltabar>i.slow{background:var(--red)}
+.deltabar .txt{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;
+  font-family:var(--mono);font-size:10px;color:var(--txt);text-shadow:0 0 6px #000}
+
+/* --- tyres --- */
+.tyres{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.tyre{border:1px solid var(--edge);border-radius:3px;padding:7px 8px;background:#0d1014}
+.tyre .tn{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:5px}
+.tyre .tn b{font-size:10px;letter-spacing:.1em;font-weight:600;text-transform:uppercase}
+.lamp{width:7px;height:7px;border-radius:50%;background:#232830;box-shadow:none;display:inline-block}
+.lamp.ok{background:var(--grn);box-shadow:0 0 7px rgba(61,220,132,.8)}
+.lamp.bad{background:var(--red);box-shadow:0 0 7px rgba(255,59,48,.8)}
+.lamp.warn{background:var(--amb);box-shadow:0 0 7px rgba(255,176,32,.8)}
+.tyre .tval{font-family:var(--mono);font-size:15px;color:var(--txt);line-height:1}
+.tyre .tlab{font-size:8px;letter-spacing:.18em;color:var(--mut);margin-bottom:3px}
+.tyre .bar{margin-top:6px}
+.tyre.empty{opacity:.35}
+
+/* --- log --- */
+.log{font-family:var(--mono);font-size:10.5px;line-height:1.55;overflow:hidden;height:100%}
+.log div{display:flex;gap:7px;padding:1.5px 0;border-bottom:1px dotted rgba(255,255,255,.05)}
+.log .t{color:var(--dim);flex:0 0 auto}
+.log .m{color:var(--txt);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.log .m.ok{color:var(--grn)} .log .m.warn{color:var(--amb)} .log .m.bad{color:var(--red)}
+.log .m.info{color:var(--blu)}
+
+/* --- minimap --- */
+.mapwrap{display:flex;flex-direction:column;align-items:center}
+.map{width:100%;height:auto;max-height:170px}
+.carcirc{fill:var(--blu);stroke:#cfe6ff;stroke-width:1.2}
+.sectdot{fill:#3a4250;stroke:#5b6472;stroke-width:1}
+
+/* --- ignition overlay --- */
+.ign{position:fixed;inset:0;z-index:100;display:flex;flex-direction:column;align-items:center;
+  justify-content:center;gap:18px;background:radial-gradient(circle at 50% 45%,#101419 0%,#050608 70%);
+  transition:opacity .45s ease}
+.ign.hide{opacity:0;pointer-events:none}
+.ign h2{font-size:34px;letter-spacing:.44em;color:var(--wht);font-weight:700;text-indent:.44em}
+.ign .tag{font-size:10px;letter-spacing:.3em;color:var(--mut);text-transform:uppercase}
+.ign .status{font-family:var(--mono);font-size:12px;color:var(--amb);min-height:18px}
+.ign button{font-size:13px;padding:12px 34px;letter-spacing:.3em}
+.nosig{position:fixed;top:41px;left:0;right:0;z-index:60;background:rgba(255,59,48,.92);
+  color:#fff;font-family:var(--mono);font-size:12px;letter-spacing:.24em;text-align:center;padding:6px;display:none}
+.nosig.on{display:block}
+
+/* --- provenance --- */
+.prov{display:none;padding:0 12px 12px;font-size:12px;line-height:1.65;color:var(--mut);max-width:920px}
+.prov.on{display:block;margin:0 auto 14px}
+.prov h3{font-size:11px;letter-spacing:.24em;color:var(--txt);text-transform:uppercase;margin:14px 0 6px}
+.prov b{color:var(--txt);font-weight:600}
+.prov code{font-family:var(--mono);color:var(--blu);font-size:11px}
+.prov ul{margin:4px 0 0 18px}
+.prov li{margin:3px 0}
+.prov .measured{color:var(--grn)} .prov .interp{color:var(--amb)}
+#provToggle{font-size:9px}
+
+@media(max-width:1180px){
+  .cockpit{grid-template-columns:1fr;height:auto;overflow:auto}
+  body{overflow:auto}
+  .col{overflow:visible}
+}
+</style>
+</head>
+<body>
+<div class="nosig" id="nosig">NO SIGNAL — BRAMA TRACONEGO UTRACONA — PONOWNE ŁĄCZENIE…</div>
+
+<div class="topbar">
+  <div class="brand">
+    <h1>Assetto Corsa</h1>
+    <span class="sub">Memphis Telemetry</span>
+  </div>
+  <span class="chip" id="chipState">SILNIEC: STOP</span>
+  <span class="chip" id="chipHealth">HEALTH: —</span>
+  <span class="chip" id="chipVer">v—</span>
+  <span class="spacer"></span>
+  <input id="token" type="password" placeholder="API TOKEN (opcjonalnie)" autocomplete="off" spellcheck="false">
+  <button id="btnToken">Podepnij token</button>
+  <button id="provToggle">Proweniencja</button>
+  <button id="btnEngine" class="pri">Start</button>
+</div>
+
+<div class="cockpit">
+  <!-- LEFT -->
+  <div class="col">
+    <div class="panel">
+      <div class="hd"><span class="lbl">Lap &amp; Sektory</span><span class="lbl" id="lapCount">LAP 0</span></div>
+      <div class="bd">
+        <div class="row"><span class="k">Czas okrążenia</span><span class="v" id="lapTime">--:--.--</span></div>
+        <div class="row"><span class="k">Ostatnie</span><span class="v" id="lastLap">— ms</span></div>
+        <div class="row"><span class="k">Najlepsze</span><span class="v" id="bestLap">— ms</span></div>
+        <div class="hr"></div>
+        <div class="row"><span class="k">Sektor 1</span><span class="v" id="s1">—</span></div>
+        <div class="row"><span class="k">Sektor 2</span><span class="v" id="s2">—</span></div>
+        <div class="row"><span class="k">Sektor 3</span><span class="v" id="s3">—</span></div>
+        <div class="hr"></div>
+        <div class="lbl" style="margin-bottom:4px">Delta do średniej</div>
+        <div class="deltabar" id="deltaBar"><div class="mid"></div><i id="deltaFill"></i><div class="txt" id="deltaTxt">—</div></div>
+      </div>
+    </div>
+
+    <div class="panel" style="flex:1;min-height:0;display:flex;flex-direction:column">
+      <div class="hd"><span class="lbl">Mapa toru</span><span class="lbl" id="mapLap">LAP 0</span></div>
+      <div class="bd mapwrap" style="flex:1;min-height:0">
+        <svg class="map" id="map" viewBox="0 0 210 150">
+          <path id="trackPath" fill="none" stroke="#2b323c" stroke-width="9" stroke-linecap="round"
+                d="M34 104 C18 66 38 28 78 24 C118 20 152 14 170 42 C188 70 176 100 146 108 C114 117 92 122 70 116 C48 110 40 120 34 104 Z"/>
+          <path id="trackLine" fill="none" stroke="#4a5462" stroke-width="1.4" stroke-dasharray="3 5"
+                d="M34 104 C18 66 38 28 78 24 C118 20 152 14 170 42 C188 70 176 100 146 108 C114 117 92 122 70 116 C48 110 40 120 34 104 Z"/>
+          <circle class="sectdot" id="sect1" r="3"/><circle class="sectdot" id="sect2" r="3"/><circle class="sectdot" id="sect3" r="3"/>
+          <circle class="carcirc" id="car" r="4.2"/>
+        </svg>
+        <div class="lbl" style="text-align:center">Tor poglądowy — rysunek oryginalny, nie obieg AC</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- CENTRE -->
+  <div class="col centre">
+    <div class="panel">
+      <div class="hd"><span class="lbl">Telemetria silnika</span><span class="lbl" id="pollLabel">ODŚWIEŻ 1000 ms</span></div>
+      <div class="bd">
+        <div class="gauges">
+          <div class="tachbox">
+            <svg class="tach" id="tach" viewBox="0 0 300 300">
+              <path id="arcBase" fill="none" stroke="#1b2028" stroke-width="16" stroke-linecap="round"/>
+              <path id="arcRed"  fill="none" stroke="#3a1512" stroke-width="16" stroke-linecap="round"/>
+              <g id="ticks"></g>
+              <text id="rpmText" x="150" y="150" text-anchor="middle" fill="#ffffff"
+                    font-family="JetBrains Mono,monospace" font-size="44" font-weight="700">0000</text>
+              <text x="150" y="176" text-anchor="middle" fill="#79818d" font-size="11"
+                    letter-spacing="4">RPM</text>
+              <g id="needle"><path d="M150 150 L146 52 L150 40 L154 52 Z" fill="#ff3b30"/>
+                <circle cx="150" cy="150" r="7" fill="#1b2028" stroke="#4a5462"/></g>
+            </svg>
+          </div>
+          <div class="gearbox">
+            <div class="gearcap">BIEG</div>
+            <div class="gear" id="gear">N</div>
+            <div class="shift" id="shift"><i></i><i></i><i></i><i></i><i></i><i></i></div>
+          </div>
+          <div class="bigread">
+            <div class="lbl">Prędkość</div>
+            <div class="n" id="speed">0</div>
+            <div class="u">REQ / MIN</div>
+            <div class="hr" style="width:100%;margin:10px 0 8px"></div>
+            <div class="lbl" style="width:100%;text-align:left">Paliwo (heap)</div>
+            <div class="bar" style="width:100%"><i id="fuelBar" style="width:0%"></i></div>
+            <div class="row" style="width:100%"><span class="k">RSS</span><span class="v" id="rss">—</span></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="panel" style="flex:1;min-height:0;display:flex;flex-direction:column">
+      <div class="hd"><span class="lbl">Dziennik telemetrii</span><span class="lbl" id="logCount">0 ZDARZEŃ</span></div>
+      <div class="bd log" id="log" style="flex:1;min-height:0"></div>
+    </div>
+  </div>
+  <!-- RIGHT -->
+  <div class="col">
+    <div class="panel">
+      <div class="hd"><span class="lbl">Opony / providery</span><span class="lbl" id="tyreCount">0</span></div>
+      <div class="bd"><div class="tyres" id="tyres"></div></div>
+    </div>
+
+    <div class="panel" style="flex:1;min-height:0;display:flex;flex-direction:column">
+      <div class="hd"><span class="lbl">Kontrola wyścigu</span><span class="lbl">RACE CONTROL</span></div>
+      <div class="bd" style="overflow:auto;flex:1;min-height:0">
+        <div class="row"><span class="k">Wersja</span><span class="v" id="rcVer">—</span></div>
+        <div class="row"><span class="k">Uptime</span><span class="v" id="rcUptime">—</span></div>
+        <div class="row"><span class="k">Health</span><span class="v" id="rcHealth">—</span></div>
+        <div class="hr"></div>
+        <div class="row"><span class="k">Łańcuch</span><span class="v" id="rcChain">—</span></div>
+        <div class="row"><span class="k">Vault</span><span class="v" id="rcVault">—</span></div>
+        <div class="row"><span class="k">Embed</span><span class="v" id="rcEmbed">—</span></div>
+        <div class="hr"></div>
+        <div class="row"><span class="k">Scheduler</span><span class="v" id="rcSched">—</span></div>
+        <div class="row"><span class="k">Zadania</span><span class="v" id="rcTasks">—</span></div>
+        <div class="row"><span class="k">Agenci</span><span class="v" id="rcAgents">—</span></div>
+        <div class="row"><span class="k">Dostawcy</span><span class="v" id="rcProv">—</span></div>
+        <div class="hr"></div>
+        <div class="row"><span class="k">RTT (poll)</span><span class="v" id="rcRtt">—</span></div>
+        <div class="row"><span class="k">Ostatni tick</span><span class="v" id="rcTick">—</span></div>
+        <div class="hr"></div>
+        <div class="lbl" style="margin-bottom:4px">Metryki (wymaga tokenu)</div>
+        <div class="row"><span class="k">Łańcuch: bloki</span><span class="v" id="mBlocks">—</span></div>
+        <div class="row"><span class="k">Zapytania ask</span><span class="v" id="mAsk">—</span></div>
+        <div class="row"><span class="k">Embeddings</span><span class="v" id="mEmbed">—</span></div>
+        <div class="row"><span class="k">Odwołania vault</span><span class="v" id="mVault">—</span></div>
+        <div class="row"><span class="k">Bezpieczny tryb</span><span class="v" id="mSafe">—</span></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="prov" id="prov">
+  <h3>Co tu jest zmierzone, a co jest interpretacją</h3>
+  <p>Ten dashboard to <b>nie</b> emulator Assetto Corsa. To cockpit z HUD-em w stylu gry, podpięty
+  pod <b>żywy</b> runtime Memphis. Metodę traktuję tak samo jak w dashboardzie „Thruster”:
+  rozdzielam fakt od interpretacji, żeby nie sprzedawać metamorfozy jako pomiaru.</p>
+  <h3>Zmierzone (z endpointów Memphis, publicznych — bez tokenu)</h3>
+  <ul>
+    <li><code>GET /api/status</code> — wersja, uptime, health, pamięć (RSS/heap), adaptery (łańcuch/vault/embed),
+        scheduler, agenci, ostatnia telemetria tur.</li>
+    <li><code>GET /v1/providers/health</code> — lista dostawców, <b>ok</b> i <b>latencyMs</b> każdego.</li>
+    <li><code>GET /health</code> — checki: baza, most Rust, provider embeddingów, wymiar indeksu.</li>
+    <li><code>GET /api/analytics</code> — tylko po podepnięciu tokenu (liczniki ask/embed/łańcucha).</li>
+    <li>RTT odcinka: zmierzony w przeglądarce wokół <code>fetch</code> — to jedyna „prędkość”, którą
+        tu widzisz.</li>
+  </ul>
+  <h3>Interpretacja (moje mapowanie, nie odczyt z API)</h3>
+  <ul>
+    <li><b>RPM</b> = RTT × 30 (ms), zakres 0–9000. Czerwona strefa od 7800, czyli od <b>260 ms</b> RTT.
+        Wyższy RPM = wolniejsza odpowiedź, nie „szybszy obrót silnika”.</li>
+    <li><b>Bieg</b> wyprowadzony z przedziałów RTT (1–6), <b>światła zmiany</b> z tego samego progu.
+        Żadnego znaczenia mechanicznego — to tylko wizualizacja pasma.</li>
+    <li><b>Opony</b> = dostawcy modelu. „Temperatura” to <code>latencyMs</code> (zielony &lt;10 ms,
+        bursztyn &lt;60 ms, czerwień od 60 ms). „Ciśnienie” to flaga <code>ok</code>.
+        <b>Zużycia nie ma</b> — brak tego źródła, więc go nie zmyślam.</li>
+    <li><b>Paliwo</b> = <code>heapUsed / heapTotal</code>. <b>Prędkość</b> = zmierzona liczba
+        zapytań na minutę (czyli ruch samego dashboardu).</li>
+    <li><b>Okrążenie</b> = 60 s zegara ściegowego; sektor = ostatnie trzy pomiary RTT;
+        samochód na mapie jedzie po własnej trasie od zera do zera co okrążenie.</li>
+  </ul>
+  <h3>Czego tu nie ma</h3>
+  <ul>
+    <li>To <b>nie</b> jest obieg z gry — tor na mapie to rysunek oryginalny, zrobiony na potrzeby HUD-u.</li>
+    <li>Brak realnej telemetrii pojazdu: nie ma tu ani Modelu 3, ani Assetto Corsa API, ani danych z wyścigu.</li>
+    <li>Bez tokenu nie zobaczysz liczników z <code>/api/analytics</code> — panel zostaje pusty, nie zmyślony.</li>
+    <li>Odświeżanie 1000 ms to kompromis: rzadziej = mniej obciąża demon, częściej = płynniejszy HUD.</li>
+  </ul>
+</div>
+
+<div class="ign" id="ign">
+  <div class="tag">Memphis Telemetry Cockpit</div>
+  <h2>Assetto Corsa</h2>
+  <div class="status" id="ignStatus">SILNIEC WYŁĄCZONY · BRAK DANYCH</div>
+  <button class="pri" id="btnStart">Start silnika</button>
+  <div class="tag" style="letter-spacing:.18em">Klawisz S = start/stop · P = proweniencja</div>
+</div>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const RPM_MAX = 9000, REDLINE = 7800, LAP_MS = 60000, POLL_MS = 1000;
+const CX = 150, CY = 150, R = 118;
+
+const S = {
+  running: false, startedAt: 0, lapStart: 0, laps: 0,
+  rtts: [], stamps: [], best: null, avg: null, last: null,
+  status: null, health: null, provs: [], events: 0,
+  prevHealth: null, prevProv: {}, prevOk: false, token: "", polls: 0,
+};
+
+/* ---------- format ---------- */
+function ms(v, d) { if (v == null || !isFinite(v)) return "—"; return (d === 1 ? v.toFixed(1) : Math.round(v)) + " ms"; }
+function clock(msTotal) {
+  if (msTotal == null) return "--:--.--";
+  const t = Math.max(0, msTotal) / 1000;
+  const m = Math.floor(t / 60), s = Math.floor(t % 60), c = Math.floor((t % 1) * 100);
+  return String(m).padStart(2, "0") + ":" + String(s).padStart(2, "0") + "." + String(c).padStart(2, "0");
+}
+function hms(sec) {
+  if (sec == null) return "—";
+  const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = Math.floor(sec % 60);
+  return h + "h " + String(m).padStart(2, "0") + "m " + String(s).padStart(2, "0") + "s";
+}
+function mb(v) { return v == null ? "—" : (v / 1048576).toFixed(0) + " MB"; }
+function band(lat) { return lat < 10 ? "ok" : lat < 60 ? "warn" : "bad"; }
+function gearFor(rtt) {
+  if (rtt <= 3) return 6; if (rtt <= 8) return 5; if (rtt <= 20) return 4;
+  if (rtt <= 60) return 3; if (rtt <= 150) return 2; if (rtt <= 400) return 1; return "N";
+}
+
+/* ---------- tach geometry (phi = clockwise from 12 o'clock) ---------- */
+function phiOf(rpm) { return 225 + (Math.min(rpm, RPM_MAX) / RPM_MAX) * 270; }
+function pt(r, phiDeg) {
+  const a = phiDeg * Math.PI / 180;
+  return [CX + r * Math.sin(a), CY - r * Math.cos(a)];
+}
+function arcPath(phi1, phi2, r) {
+  const [x1, y1] = pt(r, phi1), [x2, y2] = pt(r, phi2);
+  const large = (phi2 - phi1) > 180 ? 1 : 0;
+  return "M " + x1.toFixed(2) + " " + y1.toFixed(2) + " A " + r + " " + r + " 0 " + large + " 1 " + x2.toFixed(2) + " " + y2.toFixed(2);
+}
+function buildTach() {
+  $("arcBase").setAttribute("d", arcPath(225, 495, R));
+  $("arcRed").setAttribute("d", arcPath(phiOf(REDLINE), 495, R));
+  const g = $("ticks");
+  let out = "";
+  for (let rpm = 0; rpm <= RPM_MAX; rpm += 500) {
+    const phi = phiOf(rpm);
+    const major = rpm % 1000 === 0;
+    const r1 = major ? R - 16 : R - 9, r2 = R - 2;
+    const [x1, y1] = pt(r1, phi), [x2, y2] = pt(r2, phi);
+    out += '<line x1="' + x1.toFixed(1) + '" y1="' + y1.toFixed(1) + '" x2="' + x2.toFixed(1) + '" y2="' + y2.toFixed(1) +
+      '" stroke="' + (rpm >= REDLINE ? "#ff3b30" : major ? "#7a828d" : "#3a424e") + '" stroke-width="' + (major ? 2 : 1) + '"/>';
+    if (major && rpm % 2000 === 0) {
+      const [tx, ty] = pt(R - 30, phi);
+      out += '<text x="' + tx.toFixed(1) + '" y="' + (ty + 4).toFixed(1) + '" text-anchor="middle" fill="#79818d" font-size="10" font-family="JetBrains Mono,monospace">' + rpm + "</text>";
+    }
+  }
+  g.innerHTML = out;
+}
+
+/* ---------- minimap ---------- */
+let trackLen = 1;
+function buildMap() {
+  const p = $("trackPath");
+  trackLen = p.getTotalLength();
+  [[$("sect1"), 0.25], [$("sect2"), 0.5], [$("sect3"), 0.75]].forEach(([el, f]) => {
+    const ptm = p.getPointAtLength(trackLen * f);
+    el.setAttribute("cx", ptm.x.toFixed(1)); el.setAttribute("cy", ptm.y.toFixed(1));
+  });
+}
+function moveCar(progress) {
+  const p = $("trackPath");
+  const ptm = p.getPointAtLength(trackLen * ((progress % 1 + 1) % 1));
+  $("car").setAttribute("cx", ptm.x.toFixed(1));
+  $("car").setAttribute("cy", ptm.y.toFixed(1));
+}
+
+/* ---------- log ---------- */
+function logEvent(msg, cls) {
+  S.events++;
+  const d = new Date();
+  const t = String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0") + ":" + String(d.getSeconds()).padStart(2, "0");
+  const box = $("log");
+  const row = document.createElement("div");
+  row.innerHTML = '<span class="t">' + t + '</span><span class="m ' + (cls || "") + '">' + msg + "</span>";
+  box.insertBefore(row, box.firstChild);
+  while (box.childNodes.length > 40) box.removeChild(box.lastChild);
+  $("logCount").textContent = S.events + " ZDARZEŃ";
+}
+
+/* ---------- fetch + poll ---------- */
+async function poll() {
+  const t0 = performance.now();
+  let st, ph, hl;
+  try {
+    st = await fetch("/api/status", { cache: "no-store" }).then((r) => r.json());
+    const rtt = performance.now() - t0;
+    ph = await fetch("/v1/providers/health", { cache: "no-store" }).then((r) => r.json());
+    hl = await fetch("/health", { cache: "no-store" }).then((r) => r.json());
+    onSignal(true);
+    ingest(st, ph, hl, rtt);
+  } catch (e) {
+    onSignal(false);
+  }
+  if (S.running) setTimeout(poll, POLL_MS);
+}
+function onSignal(ok) {
+  if (ok && !S.prevOk) { logEvent("SYGNAŁ ODBITY · brama traconego wraca", "ok"); S.prevOk = true; }
+  if (!ok && S.prevOk) { logEvent("NO SIGNAL · brama traconego utracona", "bad"); S.prevOk = false; }
+  $("nosig").classList.toggle("on", !ok);
+}
+function ingest(st, ph, hl, rtt) {
+  S.polls++;
+  S.stamps.push(Date.now());
+  while (S.stamps.length && Date.now() - S.stamps[0] > 60000) S.stamps.shift();
+  S.rtts.push(rtt);
+  if (S.rtts.length > 120) S.rtts.shift();
+  S.last = rtt;
+  S.best = Math.min.apply(null, S.rtts);
+  const recent = S.rtts.slice(-20);
+  S.avg = recent.reduce((a, b) => a + b, 0) / recent.length;
+  S.status = st; S.health = hl; S.provs = (ph && ph.providers) || [];
+
+  const hc = (st.health && st.health.color) || "unknown";
+  if (hc !== S.prevHealth) {
+    logEvent("HEALTH → " + String(hc).toUpperCase() + " · " + ((st.health && st.health.message) || ""), hc === "green" ? "ok" : hc === "yellow" ? "warn" : "bad");
+    S.prevHealth = hc;
+  }
+  S.provs.forEach((p) => {
+    const key = p.name, b = band(p.latencyMs ?? 9999);
+    const prev = S.prevProv[key];
+    if (prev && prev.b !== b) logEvent("DOSTAWCA " + key + " · przepustowość " + bandName(b) + " (" + (p.latencyMs ?? "?") + " ms)", b === "ok" ? "ok" : b === "warn" ? "warn" : "bad");
+    if (prev && prev.ok !== p.ok) logEvent("DOSTAWCA " + key + " → " + (p.ok ? "OK" : "AWARIA"), p.ok ? "ok" : "bad");
+    S.prevProv[key] = { b: b, ok: p.ok };
+  });
+  render();
+}
+function bandName(b) { return b === "ok" ? "ZIELONY" : b === "warn" ? "BURSZTYN" : "CZERWONY"; }
+
+/* ---------- render ---------- */
+function render() {
+  const now = Date.now();
+  const rtt = S.last ?? 0;
+  const rpm = Math.min(RPM_MAX, rtt * 30);
+
+  $("rpmText").textContent = String(Math.round(rpm)).padStart(4, "0");
+  $("needle").setAttribute("transform", "rotate(" + phiOf(rpm).toFixed(2) + " " + CX + " " + CY + ")");
+  const g = gearFor(rtt);
+  $("gear").textContent = g;
+  $("gear").classList.toggle("red", g === "N");
+  const lit = rpm >= REDLINE ? 6 : rpm >= 7000 ? 4 : rpm >= 6000 ? 2 : 0;
+  Array.prototype.forEach.call($("shift").children, (el, i) => {
+    el.classList.toggle("lit", i < lit);
+    el.classList.toggle("hot", rpm >= REDLINE && i < lit);
+  });
+
+  $("speed").textContent = S.stamps.length;
+  const st = S.status;
+  if (st && st.memory) {
+    const ratio = st.memory.heapTotal ? (st.memory.heapUsed / st.memory.heapTotal) * 100 : 0;
+    const bar = $("fuelBar");
+    bar.style.width = Math.min(100, ratio).toFixed(1) + "%";
+    bar.className = ratio > 90 ? "red" : ratio > 70 ? "amb" : "";
+    $("rss").textContent = mb(st.memory.rss);
+  }
+
+  $("lapTime").textContent = clock(S.startedAt ? now - S.startedAt : null);
+  $("lapCount").textContent = "LAP " + S.laps;
+  $("mapLap").textContent = "LAP " + S.laps;
+  $("lastLap").textContent = ms(S.last, 1);
+  $("bestLap").textContent = ms(S.best, 1);
+  const n = S.rtts.length;
+  $("s1").textContent = n >= 3 ? ms(S.rtts[n - 3], 1) : "—";
+  $("s2").textContent = n >= 2 ? ms(S.rtts[n - 2], 1) : "—";
+  $("s3").textContent = n >= 1 ? ms(S.rtts[n - 1], 1) : "—";
+
+  if (S.avg != null) {
+    const d = S.last - S.avg;
+    const frac = Math.max(-1, Math.min(1, d / Math.max(20, S.avg)));
+    const fill = $("deltaFill");
+    const w = Math.abs(frac) * 50;
+    if (frac >= 0) { fill.style.left = "50%"; fill.style.width = w + "%"; fill.className = "slow"; }
+    else { fill.style.left = (50 - w) + "%"; fill.style.width = w + "%"; fill.className = ""; }
+    $("deltaTxt").textContent = (d >= 0 ? "+" : "") + d.toFixed(1) + " ms  (śr. " + S.avg.toFixed(1) + ")";
+  }
+
+  renderTyres();
+  renderRaceControl();
+  moveCar(S.startedAt ? ((now - S.lapStart) % LAP_MS) / LAP_MS : 0);
+  if (S.startedAt && now - S.lapStart >= LAP_MS) {
+    S.lapStart += LAP_MS; S.laps++;
+    logEvent("OKRĄŻENIE " + S.laps + " ZAMKNIĘTE", "info");
+  }
+}
+function renderTyres() {
+  const box = $("tyres");
+  const slots = 4;
+  let out = "";
+  for (let i = 0; i < slots; i++) {
+    const p = S.provs[i];
+    if (!p) {
+      out += '<div class="tyre empty"><div class="tn"><b>—</b><span class="lamp"></span></div>' +
+        '<div class="tlab">TEMPERATURA</div><div class="tval">—</div><div class="bar"><i style="width:0%"></i></div></div>';
+      continue;
+    }
+    const lat = p.latencyMs ?? null;
+    const b = band(lat ?? 9999);
+    const w = Math.min(100, ((lat ?? 0) / 60) * 100);
+    out += '<div class="tyre"><div class="tn"><b>' + p.name + '</b><span class="lamp ' + (p.ok ? "ok" : "bad") + '"></span></div>' +
+      '<div class="tlab">TEMPERATURA · LATENCY</div><div class="tval">' + (lat == null ? "—" : lat + " ms") + '</div>' +
+      '<div class="bar"><i class="' + (b === "ok" ? "" : b) + '" style="width:' + w.toFixed(0) + '%"></i></div>' +
+      '<div class="tlab" style="margin-top:4px">CIŚNIENIE · OK</div></div>';
+  }
+  box.innerHTML = out;
+  $("tyreCount").textContent = S.provs.length + " / 4";
+}
+function renderRaceControl() {
+  const st = S.status, hl = S.health;
+  if (!st) return;
+  $("rcVer").textContent = st.version || "—";
+  $("rcUptime").textContent = hms(st.uptimeSec ?? st.uptime);
+  const hc = (st.health && st.health.color) || "unknown";
+  $("rcHealth").textContent = hc.toUpperCase();
+  $("chipHealth").textContent = "HEALTH: " + hc.toUpperCase();
+  const chip = $("chipHealth");
+  chip.className = "chip " + (hc === "green" ? "on" : hc === "yellow" ? "warn" : "bad");
+  $("chipVer").textContent = "v" + (st.version || "—");
+  const ad = st.adapters || {};
+  const on = (x) => (x && (x.bridgeLoaded ?? x.loaded)) ? "OK" : "BRAK";
+  $("rcChain").textContent = on(ad.chain) + " · " + ((ad.chain && ad.chain.backend) || "—");
+  $("rcVault").textContent = on(ad.vault) + " · " + ((ad.vault && ad.vault.vaultApiAvailable) ? "API" : "—");
+  $("rcEmbed").textContent = on(ad.embed) + " · " + ((ad.embed && ad.embed.embedApiAvailable) ? "API" : "—");
+  const sc = st.scheduler || {};
+  $("rcSched").textContent = (sc.effectiveTarget || "—") + (sc.running ? " · RUN" : " · STOP");
+  const tk = sc.tasks || {};
+  $("rcTasks").textContent = (tk.total ?? "—") + " / " + (tk.enabled ?? "—") + " · overdue " + (tk.overdue ?? "—");
+  $("rcAgents").textContent = (st.agents ? st.agents.online : "—") + " / " + (st.agents ? st.agents.total : "—");
+  const okProv = S.provs.filter((p) => p.ok).length;
+  $("rcProv").textContent = okProv + " / " + S.provs.length + " · " + (S.provs.map((p) => p.name).join(", ") || "—");
+  $("rcRtt").textContent = ms(S.last, 1);
+  $("rcTick").textContent = new Date().toLocaleTimeString("pl-PL");
+  if (hl && hl.checks) {
+    const c = hl.checks;
+    const dim = (x) => x && x.status === "ok" ? "OK" : (x && x.status) ? x.status : "—";
+    logEventOnce("HEALTH CHECK: baza " + dim(c.database) + " · most " + dim(c.rust_bridge) + " · embed " + dim(c.embedding_provider), "info");
+  }
+}
+let lastCheckLog = 0;
+function logEventOnce(msg, cls) {
+  if (Date.now() - lastCheckLog < 30000) return;
+  lastCheckLog = Date.now();
+  logEvent(msg, cls);
+}
+
+/* ---------- analytics (opcjonalny token) ---------- */
+async function pullAnalytics() {
+  if (!S.token) return;
+  try {
+    const r = await fetch("/api/analytics", { headers: { Authorization: "Bearer " + S.token }, cache: "no-store" });
+    if (!r.ok) { $("mBlocks").textContent = "—" ; logEvent("ANALYTICS: " + r.status + " · token odrzucony", "bad"); return; }
+    const a = await r.json();
+    $("mBlocks").textContent = (a.chain && a.chain.blocksTotal) ?? "—";
+    $("mAsk").textContent = (a.ask && a.ask.requestsTotal) ?? "—";
+    $("mEmbed").textContent = (a.embed && a.embed.queriesTotal) ?? "—";
+    $("mSafe").textContent = (a.safe_mode && a.safe_mode.denialsTotal) ?? "—";
+    $("mVault").textContent = (a.dual_approval && a.dual_approval.transitionsTotal) ?? "—";
+    logEvent("ANALYTICS podpięte · token działa", "ok");
+  } catch (e) {
+    logEvent("ANALYTICS: błąd sieci", "bad");
+  }
+}
+
+/* ---------- engine ---------- */
+function startEngine() {
+  if (S.running) return;
+  S.running = true;
+  S.startedAt = Date.now();
+  S.lapStart = Date.now();
+  S.laps = 0;
+  $("ign").classList.add("hide");
+  $("btnEngine").textContent = "Stop";
+  $("btnEngine").classList.remove("pri");
+  $("chipState").textContent = "SILNIEC: PRACA";
+  $("chipState").className = "chip on";
+  $("ignStatus").textContent = "ROZRUCH…";
+  logEvent("SILNIEC ODPALONY · telemetria na żywo", "ok");
+  poll();
+}
+function stopEngine() {
+  S.running = false;
+  $("ign").classList.remove("hide");
+  $("btnEngine").textContent = "Start";
+  $("btnEngine").classList.add("pri");
+  $("chipState").textContent = "SILNIEC: STOP";
+  $("chipState").className = "chip";
+  $("ignStatus").textContent = "SILNIEC WYŁĄCZONY · BRAK DANYCH";
+}
+
+/* ---------- wiring ---------- */
+$("btnStart").addEventListener("click", startEngine);
+$("btnEngine").addEventListener("click", () => (S.running ? stopEngine() : startEngine()));
+$("provToggle").addEventListener("click", () => {
+  const p = $("prov");
+  p.classList.toggle("on");
+  $("provToggle").textContent = p.classList.contains("on") ? "Ukryj proweniencję" : "Proweniencja";
+});
+$("btnToken").addEventListener("click", () => {
+  S.token = ($("token").value || "").trim();
+  if (!S.token) { logEvent("TOKEN: pusty · panel metryk zostaje wyłączony", "warn"); return; }
+  try { sessionStorage.setItem("memphis_token", S.token); } catch (e) {}
+  pullAnalytics();
+});
+document.addEventListener("keydown", (e) => {
+  if (e.target && (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA")) return;
+  const k = e.key.toLowerCase();
+  if (k === "s") { S.running ? stopEngine() : startEngine(); }
+  if (k === "p") { $("provToggle").click(); }
+});
+try { const saved = sessionStorage.getItem("memphis_token"); if (saved) { S.token = saved; $("token").value = saved; } } catch (e) {}
+
+/* ---------- init ---------- */
+buildTach();
+buildMap();
+if (location.protocol === "file:") {
+  $("ignStatus").textContent = "OTWÓRZ PRZEZ SERWER · node serve.mjs → http://127.0.0.1:8099/";
+  $("btnStart").disabled = true;
+} else {
+  $("ignStatus").textContent = "GOTOWY · " + (location.host || "localhost") + " · naciśnij START";
+}
+window.addEventListener("resize", () => { buildTach(); buildMap(); });
+</script>
+</body>
+</html>

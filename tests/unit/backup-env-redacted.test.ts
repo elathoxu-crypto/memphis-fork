@@ -12,20 +12,17 @@
  *     manual `memphis vault add` re-runs for each provider
  */
 
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import { createBackup, restoreBackup, listArchiveContents } from '../../src/infra/cli/commands/backup.js';
+import {
+  createBackup,
+  restoreBackup,
+  listArchiveContents,
+} from '../../src/infra/cli/commands/backup.js';
 
 interface DrillEnv {
   memphisRoot: string;
@@ -90,7 +87,9 @@ describe('backup .env-redacted capture (Phase C)', () => {
     });
 
     const entries = listArchiveContents(created.backupPath);
-    const redactedInArchive = entries.find((e) => e.endsWith('.env-redacted') || e === './.env-redacted');
+    const redactedInArchive = entries.find(
+      (e) => e.endsWith('.env-redacted') || e === './.env-redacted',
+    );
     expect(redactedInArchive).toBeDefined();
 
     // Read the archive's .env-redacted content via restore-then-inspect.
@@ -99,7 +98,7 @@ describe('backup .env-redacted capture (Phase C)', () => {
     // .env carries the non-secrets but NOT the secrets.
   });
 
-  it('round-trips: secrets stripped, non-secrets restored to fresh installRoot/.env', async () => {
+  it('round-trips: secrets stripped, non-secrets remain inert in isolated recovery', async () => {
     const seedEnv = [
       'MEMPHIS_VAULT_PEPPER=topSecretPepperShouldNotLeak',
       'MEMPHIS_API_TOKEN=longLivedAuthToken123',
@@ -121,17 +120,17 @@ describe('backup .env-redacted capture (Phase C)', () => {
     rmSync(join(env.installRoot, '.env'));
     expect(existsSync(join(env.installRoot, '.env'))).toBe(false);
 
-    await restoreBackup({
+    const recovered = await restoreBackup({
       file: created.file,
-      memphisRoot: env.memphisRoot,
+      into: join(env.installRoot, 'isolated-recovery'),
       backupRoot: env.backupRoot,
       confirm: true,
       showProgress: false,
     });
 
     // installRoot/.env should now exist with non-secrets but no secrets.
-    expect(existsSync(join(env.installRoot, '.env'))).toBe(true);
-    const restoredEnv = readFileSync(join(env.installRoot, '.env'), 'utf8');
+    expect(existsSync(join(env.installRoot, '.env'))).toBe(false);
+    const restoredEnv = readFileSync(join(recovered.restoredPath, '.env-redacted'), 'utf8');
 
     // Non-secret config preserved
     expect(restoredEnv).toContain('MINIMAX_VAULT_KEY=minimax_api_key');
@@ -145,10 +144,9 @@ describe('backup .env-redacted capture (Phase C)', () => {
   });
 
   it('does not overwrite existing keys in installRoot/.env on restore', async () => {
-    const seedEnv = [
-      'MINIMAX_VAULT_KEY=archived-key-pointer',
-      'DEFAULT_PROVIDER=minimax',
-    ].join('\n');
+    const seedEnv = ['MINIMAX_VAULT_KEY=archived-key-pointer', 'DEFAULT_PROVIDER=minimax'].join(
+      '\n',
+    );
     writeFileSync(join(env.installRoot, '.env'), seedEnv, 'utf8');
 
     const created = await createBackup({
@@ -162,16 +160,15 @@ describe('backup .env-redacted capture (Phase C)', () => {
     // for an existing key, plus a new key the archive doesn't know.
     writeFileSync(
       join(env.installRoot, '.env'),
-      [
-        'MINIMAX_VAULT_KEY=operator-edited-pointer',
-        'MEMPHIS_API_TOKEN=operator-set-token',
-      ].join('\n'),
+      ['MINIMAX_VAULT_KEY=operator-edited-pointer', 'MEMPHIS_API_TOKEN=operator-set-token'].join(
+        '\n',
+      ),
       'utf8',
     );
 
-    await restoreBackup({
+    const recovered = await restoreBackup({
       file: created.file,
-      memphisRoot: env.memphisRoot,
+      into: join(env.installRoot, 'isolated-recovery'),
       backupRoot: env.backupRoot,
       confirm: true,
       showProgress: false,
@@ -184,7 +181,10 @@ describe('backup .env-redacted capture (Phase C)', () => {
     // Operator's manual addition preserved
     expect(restored).toContain('MEMPHIS_API_TOKEN=operator-set-token');
     // Missing-from-existing key gets appended from the archive
-    expect(restored).toContain('DEFAULT_PROVIDER=minimax');
+    expect(restored).not.toContain('DEFAULT_PROVIDER=minimax');
+    expect(readFileSync(join(recovered.restoredPath, '.env-redacted'), 'utf8')).toContain(
+      'DEFAULT_PROVIDER=minimax',
+    );
   });
 
   it('skips capture when no installRoot/.env exists', async () => {
@@ -198,9 +198,7 @@ describe('backup .env-redacted capture (Phase C)', () => {
     });
 
     const entries = listArchiveContents(created.backupPath);
-    const redacted = entries.find(
-      (e) => e.endsWith('.env-redacted') || e === './.env-redacted',
-    );
+    const redacted = entries.find((e) => e.endsWith('.env-redacted') || e === './.env-redacted');
     expect(redacted).toBeUndefined();
   });
 });

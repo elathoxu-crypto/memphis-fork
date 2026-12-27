@@ -1,4 +1,14 @@
 #!/usr/bin/env bash
+# SAFETY HOLD: this legacy workflow deletes the active installation before
+# attempting the now-disabled in-place restore. A standard archive does not
+# include protected vault material; availability of a pepper alone cannot
+# reconstruct it. Do not remove this unconditional guard until a separately
+# reviewed, crash-recoverable cutover and authenticated credential recovery
+# procedure have passed their acceptance tests.
+printf '%s\n' 'Fresh-install tear-down is disabled. Preserve the existing installation and all recovery material. Use backup restore <file> --into <fresh-directory> for isolated data extraction only; do not treat it as a live cutover or vault recovery.' >&2
+exit 78
+
+# Historical implementation below is retained for audit only; unreachable.
 # 06-fresh-install-and-restore.sh
 # Fresh-install audit: snapshot current Memphis install, tear it down,
 # run the curl-installer flow on the same host, and restore from the

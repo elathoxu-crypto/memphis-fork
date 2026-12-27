@@ -1,13 +1,13 @@
 import { stdin as input, stdout as output } from 'node:process';
 import readline from 'node:readline/promises';
 
+import type { ChatState } from './chat-turn.js';
 import { runChatTurn } from './chat-turn.js';
 import type { ProviderName } from '../../core/types.js';
 import type { MemoryClient } from '../../gateway/chat-types.js';
 import type { ConversationContextService } from '../../gateway/conversation-context-service.js';
 import type { OrchestrationService } from '../../modules/orchestration/service.js';
 import type { ChatMessage, ChatToolDefinition, ChatToolCall } from '../../providers/index.js';
-import type { RuntimeProvider } from '../../providers/runtime.js';
 import { sanitizeForTerminal } from '../security/sanitizers.js';
 
 export type InteractiveChatOptions = {
@@ -20,6 +20,7 @@ export type InteractiveChatOptions = {
   conversationId?: string;
   conversationContext?: ConversationContextService;
   systemPrompt?: string;
+  offlineSystemPrompt?: string;
   tools?: ChatToolDefinition[];
   toolExecutor?: (call: ChatToolCall) => Promise<string>;
   persistSession?: (entry: {
@@ -68,23 +69,7 @@ export async function runInteractiveChat(options: InteractiveChatOptions): Promi
   };
 
   // Per-turn cascade: resolve provider fresh each turn, keep messages across turns
-  const chatState: {
-    provider: RuntimeProvider;
-    memory?: MemoryClient;
-    userId?: string;
-    conversationId?: string;
-    conversationContext?: ConversationContextService;
-    model?: string;
-    systemPrompt?: string;
-    tools?: ChatToolDefinition[];
-    toolExecutor?: (call: ChatToolCall) => Promise<string>;
-    persistSession?: (entry: {
-      userText: string;
-      assistantReply: string;
-      messages: ChatMessage[];
-    }) => Promise<void> | void;
-    messages: ChatMessage[];
-  } = {
+  const chatState: ChatState = {
     provider: undefined!, // resolved per-turn via cascade
     memory: options.memory,
     userId: options.userId,
@@ -92,6 +77,7 @@ export async function runInteractiveChat(options: InteractiveChatOptions): Promi
     conversationContext: options.conversationContext,
     model: options.model,
     systemPrompt: options.systemPrompt,
+    offlineSystemPrompt: options.offlineSystemPrompt,
     tools: options.tools,
     toolExecutor: options.toolExecutor,
     persistSession: options.persistSession,
@@ -103,6 +89,9 @@ export async function runInteractiveChat(options: InteractiveChatOptions): Promi
   if (mode === 'canonical') {
     const cascade = options.orchestration.getCascadeResult(state.provider, state.strategy);
     chatState.provider = cascade.provider;
+    chatState.offlineFallback = options.orchestration.getOfflineFallbackProvider?.(
+      cascade.provider.name,
+    );
     lastDegraded = cascade.degraded;
     if (cascade.degraded && cascade.reason) {
       const safeReason = sanitizeForTerminal(cascade.reason);
@@ -180,6 +169,9 @@ export async function runInteractiveChat(options: InteractiveChatOptions): Promi
           // Re-cascade each turn: provider may recover or degrade mid-session
           const cascade = options.orchestration.getCascadeResult(state.provider, state.strategy);
           chatState.provider = cascade.provider;
+          chatState.offlineFallback = options.orchestration.getOfflineFallbackProvider?.(
+            cascade.provider.name,
+          );
           chatState.model = state.model;
 
           if (cascade.degraded && !lastDegraded && cascade.reason) {

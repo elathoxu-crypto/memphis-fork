@@ -1,4 +1,6 @@
 import { AppError, errorTemplates } from '../../core/errors.js';
+import type { ProviderHealth } from '../../core/types.js';
+import { providerHealthErrorFailure, providerHealthHttpFailure } from '../health-projection.js';
 
 type DecentralizedGenerateRequest = {
   input: string;
@@ -23,7 +25,7 @@ export class DecentralizedLlmClient {
     private readonly defaultTimeoutMs = 30_000,
   ) {}
 
-  public async healthCheck(): Promise<{ ok: boolean; latencyMs?: number; error?: string }> {
+  public async healthCheck(): Promise<Omit<ProviderHealth, 'name'>> {
     const started = Date.now();
     try {
       const res = await fetch(`${this.baseUrl}/health`, {
@@ -31,12 +33,18 @@ export class DecentralizedLlmClient {
         signal: AbortSignal.timeout(2000),
       });
 
-      if (!res.ok) return { ok: false, error: `HTTP_${res.status}` };
+      if (!res.ok)
+        return {
+          ok: false,
+          latencyMs: Date.now() - started,
+          ...providerHealthHttpFailure(res.status),
+        };
       return { ok: true, latencyMs: Date.now() - started };
     } catch (error) {
       return {
         ok: false,
-        error: error instanceof Error ? error.message : 'Unknown health check error',
+        latencyMs: Date.now() - started,
+        ...providerHealthErrorFailure(error),
       };
     }
   }

@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { AppError } from '../../src/core/errors.js';
 import { runAgentLoop } from '../../src/gateway/agent-runtime.js';
 import type { LlmClient, ToolExecutor } from '../../src/gateway/chat-types.js';
 import { providerToLlmClient } from '../../src/gateway/provider-adapter.js';
@@ -33,6 +34,71 @@ describe('Telegram interactive agent bounds', () => {
     expect(result.reply).toContain('Część działań mogła już zostać wykonana');
     expect(result.reply).not.toContain('unexecuted work is complete');
     expect(result.haltReason).toBe('max_tool_calls_exceeded');
+  });
+
+  it('preserves tool evidence when the next context preflight cannot fit', async () => {
+    const complete = vi
+      .fn<LlmClient['complete']>()
+      .mockResolvedValueOnce({
+        content: '',
+        tool_calls: [{ id: 'tool-once', name: 'example', arguments: {} }],
+        effectiveContextWindow: 6_000,
+      })
+      .mockRejectedValueOnce(
+        new AppError('VALIDATION_ERROR', 'fixture exceeds context', 400, {
+          source: 'context-window-guard',
+        }),
+      );
+    const execute = vi.fn(async () => '{"fixture":"written once"}');
+    const result = await runAgentLoop({
+      systemPrompt: 'system',
+      messages: [{ role: 'user', content: 'do the exact task' }],
+      llm: { complete },
+      surface: 'telegram',
+      toolExecutor: {
+        listTools: () => [
+          { name: 'example', description: 'fixture', inputSchema: { type: 'object' } },
+        ],
+        execute,
+      },
+      providerTimeoutMs: 2000,
+    });
+    expect(result.haltReason).toBe('context_budget_exceeded');
+    expect(result.effectiveContextWindow).toBe(6_000);
+    expect(result.reply).toContain('Część działań mogła już zostać wykonana');
+    expect(result.messages).toContainEqual({ role: 'user', content: 'do the exact task' });
+    expect(result.messages).toContainEqual(
+      expect.objectContaining({
+        role: 'tool',
+        tool_call_id: 'tool-once',
+        content: expect.stringContaining('written once'),
+      }),
+    );
+    expect(execute).toHaveBeenCalledOnce();
+    expect(complete).toHaveBeenCalledTimes(2);
+  });
+
+  it('retains the smallest observed provider context in a successful agent loop', async () => {
+    const complete = vi
+      .fn<LlmClient['complete']>()
+      .mockResolvedValueOnce({
+        content: '',
+        tool_calls: [{ id: 'tool-once', name: 'example', arguments: {} }],
+        effectiveContextWindow: 6_000,
+      })
+      .mockResolvedValueOnce({ content: 'done', effectiveContextWindow: 10_000 });
+    const result = await runAgentLoop({
+      systemPrompt: 'system',
+      messages: [{ role: 'user', content: 'lookup' }],
+      llm: { complete },
+      toolExecutor: {
+        listTools: () => [
+          { name: 'example', description: 'fixture', inputSchema: { type: 'object' } },
+        ],
+        execute: vi.fn(async () => '42'),
+      },
+    });
+    expect(result.effectiveContextWindow).toBe(6_000);
   });
 
   it('aborts a stalled provider call and releases the waiting caller', async () => {

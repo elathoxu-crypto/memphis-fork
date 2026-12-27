@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { OllamaProvider, resolveOllamaOptions } from '../../src/providers/index.js';
+import { isLoopbackOllamaUrl, ollamaShowContext } from '../../src/providers/ollama-context.js';
 
 describe('resolveOllamaOptions', () => {
   it('applies offline-friendly defaults when nothing is configured', () => {
@@ -54,6 +55,45 @@ describe('resolveOllamaOptions', () => {
     expect(out.num_ctx).toBe(4096);
   });
 
+  it('narrows inherited generation limits to configured and installed local budgets', () => {
+    const out = resolveOllamaOptions(
+      { numCtx: 16384, maxTokens: 4096 },
+      {
+        OLLAMA_NUM_CTX: '4096',
+        OLLAMA_NUM_PREDICT_OFFLINE: '256',
+      },
+      3072,
+    );
+    expect(out).toMatchObject({ num_ctx: 3072, num_predict: 256 });
+    expect(resolveOllamaOptions({ maxTokens: 4096 }, { OLLAMA_NUM_CTX: '2048' })).toMatchObject({
+      num_ctx: 2048,
+      num_predict: 1024,
+    });
+  });
+
+  it('only accepts literal loopback endpoints for offline routing', () => {
+    for (const value of [undefined, 'http://127.0.0.1:11434', 'http://[::1]:11434/']) {
+      expect(isLoopbackOllamaUrl(value)).toBe(true);
+    }
+    for (const value of [
+      'http://localhost:11434',
+      'http://127.0.0.1.evil',
+      'http://127.0.0.1:0',
+      'http://127.0.0.1:65536',
+      'http://127.0.0.1/path',
+      'http://user@127.0.0.1',
+      'https://127.0.0.1',
+      'http://127.0.0.1?x=y',
+    ]) {
+      expect(isLoopbackOllamaUrl(value)).toBe(false);
+    }
+    expect(
+      ollamaShowContext({
+        model_info: { 'general.architecture': 'qwen2', 'qwen2.context_length': 32768 },
+      }),
+    ).toBe(32768);
+  });
+
   it('ignores non-numeric env values (falls back to default)', () => {
     const out = resolveOllamaOptions(undefined, {
       OLLAMA_TEMPERATURE: 'not-a-number',
@@ -103,6 +143,25 @@ describe('OllamaProvider.chat plumbs tuning into request body', () => {
       repeat_penalty: 1.15,
       temperature: 0.2,
       num_predict: 4096,
+    });
+  });
+
+  it('clamps a request against discovered installed model metadata', async () => {
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ models: [{ name: 'tiny:latest', details: { context_length: 3072 } }] }),
+    });
+    const provider = new OllamaProvider({
+      model: 'tiny',
+      rawEnv: { OLLAMA_NUM_CTX: '4096', OLLAMA_NUM_PREDICT_OFFLINE: '256' },
+    });
+    await provider.listModels();
+    await provider.chat([{ role: 'user', content: 'hello' }], { maxTokens: 4096 });
+    const [, init] = fetchMock.mock.calls[1];
+    expect(init.redirect).toBe('error');
+    expect(JSON.parse(init.body as string).options).toMatchObject({
+      num_ctx: 3072,
+      num_predict: 256,
     });
   });
 

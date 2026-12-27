@@ -2,6 +2,7 @@ import { parseBool } from '../../core/env.js';
 import type { ProviderName } from '../../core/types.js';
 import { DEFAULT_MINIMAX_MODEL } from '../../providers/minimax/config.js';
 import { resolveModelCapabilitySnapshot } from '../../providers/model-capabilities.js';
+import { ollamaModelContext, ollamaShowContext } from '../../providers/ollama-context.js';
 import {
   CODEX_SUPPORTED_MODEL_PRESETS,
   codexBinaryAvailable,
@@ -32,7 +33,7 @@ export type ProviderListItem = {
 export type ModelCapability = {
   supports_streaming: boolean;
   supports_vision: boolean;
-  context_window: number;
+  context_window: number | null;
 };
 
 export type ModelListItem = {
@@ -171,8 +172,14 @@ function toCliCapability(
   provider: ProviderName,
   model: string,
   env: NodeJS.ProcessEnv = process.env,
+  installedOllamaModelContext?: number,
 ): ModelCapability {
-  const snapshot = resolveModelCapabilitySnapshot(provider, model, env);
+  const snapshot = resolveModelCapabilitySnapshot(
+    provider,
+    model,
+    env,
+    installedOllamaModelContext,
+  );
   // The account may grant less than the model declares. Report the limit the
   // account actually enforces, never the advertised one alone.
   const accountWindow =
@@ -183,7 +190,14 @@ function toCliCapability(
   return {
     supports_streaming: snapshot?.supportsStreaming ?? true,
     supports_vision: snapshot?.supportsVision ?? false,
-    context_window: accountWindow === undefined ? declared : Math.min(declared, accountWindow),
+    context_window:
+      provider === 'ollama'
+        ? installedOllamaModelContext === undefined
+          ? null
+          : (snapshot?.contextWindowTokens ?? null)
+        : accountWindow === undefined
+          ? declared
+          : Math.min(declared, accountWindow),
   };
 }
 
@@ -249,18 +263,41 @@ async function listOllamaModels(env: NodeJS.ProcessEnv): Promise<ModelListItem[]
   try {
     const payload = (await fetchJson(
       `${baseUrl.replace(/\/$/, '')}/api/tags`,
-      undefined,
+      { redirect: 'error' },
       5000,
-    )) as { models?: Array<{ name?: string }> };
-    const names = (payload.models ?? [])
-      .map((item) => item.name)
-      .filter((name): name is string => Boolean(name && name.trim().length > 0));
-    if (names.length > 0) {
-      return names.map((model) => ({
-        provider: 'ollama',
-        model,
-        capabilities: toCliCapability('ollama', model),
-      }));
+    )) as { models?: Array<{ name?: string; details?: unknown }> };
+    const items = (payload.models ?? []).flatMap((item) =>
+      item.name?.trim() ? [{ name: item.name, context: ollamaModelContext(item) }] : [],
+    );
+    if (items.length > 0) {
+      return Promise.all(
+        items.map(async ({ name, context }) => {
+          let installedContext = context;
+          if (installedContext === undefined) {
+            try {
+              installedContext = ollamaShowContext(
+                await fetchJson(
+                  `${baseUrl.replace(/\/$/, '')}/api/show`,
+                  {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ model: name }),
+                    redirect: 'error',
+                  },
+                  3000,
+                ),
+              );
+            } catch {
+              /* No verified model window. Do not invent a capability. */
+            }
+          }
+          return {
+            provider: 'ollama' as const,
+            model: name,
+            capabilities: toCliCapability('ollama', name, env, installedContext),
+          };
+        }),
+      );
     }
   } catch {
     // graceful timeout/failure -> default model
@@ -271,7 +308,7 @@ async function listOllamaModels(env: NodeJS.ProcessEnv): Promise<ModelListItem[]
     {
       provider: 'ollama',
       model: fallbackModel,
-      capabilities: toCliCapability('ollama', fallbackModel),
+      capabilities: toCliCapability('ollama', fallbackModel, env),
     },
   ];
 }

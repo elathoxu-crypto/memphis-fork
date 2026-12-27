@@ -19,6 +19,14 @@ import type {
   ConversationPromptOverlay,
 } from './conversation-context-service.js';
 import {
+  buildOfflineFallbackPrompt,
+  isFreshUserExchange,
+  localFallbackEnabled,
+  offlineFallbackNotice,
+  offlineOutputTokens,
+  type OfflineFallbackCandidate,
+} from './offline-local-fallback.js';
+import {
   auditPromptFragmentAssessment,
   type InputRiskClassification,
   auditInputClassification,
@@ -55,11 +63,14 @@ import {
 import { applyCognitiveMode, type CognitiveModeContribution } from '../cognitive/mode-dispatch.js';
 import { LOG_LEVEL } from '../config/env-registry.js';
 import { AppError } from '../core/errors.js';
-import type { RuntimeTelemetry, TokenUsage } from '../core/types.js';
+import type { DegradationInfo, RuntimeTelemetry, TokenUsage } from '../core/types.js';
 import { metrics } from '../infra/logging/metrics.js';
 import { createPinoLogger } from '../infra/logging/pino.js';
 import { instrument } from '../infra/observability/instrument.js';
-import { withProviderBudget } from '../infra/runtime/provider-budget-ledger.js';
+import {
+  providerOutputReservation,
+  withProviderBudget,
+} from '../infra/runtime/provider-budget-ledger.js';
 import {
   buildRuntimeTelemetry,
   ESTIMATED_CHARS_PER_TOKEN,
@@ -68,6 +79,8 @@ import {
 } from '../infra/runtime/turn-telemetry.js';
 import type { ChatMessage, ChatToolCall, ChatToolDefinition } from '../providers/index.js';
 import { resolveModelCapabilitySnapshot } from '../providers/model-capabilities.js';
+import { resolveOllamaContextLimit } from '../providers/ollama-context.js';
+import { codexLocalFallbackReason } from '../providers/openai-codex/client.js';
 import type { RuntimeProvider } from '../providers/runtime.js';
 import { scanContent } from '../security/content-scan.js';
 import { emitRuntimeSecurityEvent } from '../security/runtime-security-events.js';
@@ -430,12 +443,18 @@ export type TurnRuntimeResult = {
   usage?: TokenUsage;
   telemetry: RuntimeTelemetry;
   persistence: TurnPersistenceStatus;
+  degradation?: DegradationInfo;
 };
 
 export type TurnRuntimeInput = {
   input?: string;
   messages?: ChatMessage[];
   provider?: RuntimeProvider;
+  /** Operator-configured local-only fallback, not a second paid provider. */
+  offlineFallback?: OfflineFallbackCandidate;
+  /** Explicit custom instructions only if the caller supplied a prebuilt
+   * full runtime prompt; undefined means systemPrompt itself was explicit. */
+  offlineSystemPrompt?: string;
   llm?: LlmClient;
   providerLabel?: string;
   defaultModel?: string;
@@ -464,6 +483,8 @@ export type TurnRuntimeInput = {
     userText: string;
     assistantReply: string;
     messages: ChatMessage[];
+    provider?: string;
+    model?: string;
   }) => Promise<void> | void;
   providerCascade?: { degraded: boolean; tier?: number; reason?: string };
 };
@@ -556,9 +577,7 @@ function hardenToolExecutor(
 
 function isNativeOnlyGatewayHidden(name: string): boolean {
   const contract = getToolContract(name);
-  return Boolean(
-    contract && (contract.gatewayHidden || !contract.exposures.includes('gateway')),
-  );
+  return Boolean(contract && (contract.gatewayHidden || !contract.exposures.includes('gateway')));
 }
 
 export function constrainToolExecutorToSurface(
@@ -592,9 +611,7 @@ export function constrainToolExecutorToSurface(
         const meta = getToolMeta(call.name);
         const nativeOnly = isNativeOnlyGatewayHidden(call.name);
         const surfaceAllowed = isToolAllowedForSurface(call.name, surfacePolicy);
-        const featureEnabled = meta
-          ? isToolEnabledByFeatureFlag(call.name, rawEnv)
-          : false;
+        const featureEnabled = meta ? isToolEnabledByFeatureFlag(call.name, rawEnv) : false;
         if (
           !meta ||
           !surfaceAllowed ||
@@ -688,18 +705,65 @@ function updateFinalAssistantMessage(messages: ChatMessage[], reply: string): Ch
   return next;
 }
 
+/**
+ * Drop a completed historical turn as a unit. Never remove the latest user
+ * instruction or split a tool-call/result pair at a user boundary. Keep
+ * system messages (including policy and error framing) intact.
+ */
+function dropOldestCompletedTurn(messages: ChatMessage[]): ChatMessage[] | undefined {
+  const userIndices = messages
+    .map((message, index) => (message.role === 'user' ? index : -1))
+    .filter((index) => index >= 0);
+  if (userIndices.length === 0) return undefined;
+  const latestUser = userIndices.at(-1)!;
+  // A leading assistant/tool prefix may be history from a caller's own
+  // window. Otherwise the first boundary closes the oldest user turn.
+  for (const boundary of userIndices) {
+    if (boundary > latestUser) break;
+    const prefix = messages.slice(0, boundary).filter((message) => message.role !== 'system');
+    if (prefix.length === 0) continue;
+    const suffix = messages.slice(boundary);
+    const callIds = (group: ChatMessage[]): Set<string> =>
+      new Set(
+        group.flatMap((message) =>
+          message.role === 'assistant'
+            ? (message.tool_calls ?? []).map((call) => call.id)
+            : message.role === 'tool'
+              ? [message.tool_call_id]
+              : [],
+        ),
+      );
+    const leftIds = callIds(prefix);
+    const rightIds = callIds(suffix);
+    // In malformed/partial history, a call and its result can straddle a
+    // user boundary. Do not select a boundary through that exchange.
+    if ([...leftIds].some((id) => rightIds.has(id))) continue;
+    return [
+      ...messages.slice(0, boundary).filter((message) => message.role === 'system'),
+      ...suffix,
+    ];
+  }
+  return undefined;
+}
+
+function containsProtectedReasoning(messages: ChatMessage[]): boolean {
+  return messages.some(
+    (message) => message.role === 'assistant' && message.reasoning_content !== undefined,
+  );
+}
+
 function trimConversationMessages(
   messages: ChatMessage[],
   limit: number | undefined,
 ): ChatMessage[] {
-  if (!limit || messages.length <= limit) return [...messages];
-
-  const hasSystemMessage = messages[0]?.role === 'system';
-  const systemPrefix = hasSystemMessage ? [messages[0]!] : [];
-  const tail = messages.slice(messages.length - limit);
-  return hasSystemMessage
-    ? [...systemPrefix, ...tail.filter((message) => message.role !== 'system')]
-    : tail;
+  let retained = [...messages];
+  if (!limit || containsProtectedReasoning(retained)) return retained;
+  while (retained.length > limit) {
+    const next = dropOldestCompletedTurn(retained);
+    if (!next) break;
+    retained = next;
+  }
+  return retained;
 }
 
 type ContextWindowGuardResult = {
@@ -708,28 +772,44 @@ type ContextWindowGuardResult = {
   truncatedMessages: number;
 };
 
-// Leave room for provider framing, tool schemas, and the response. Those are
-// not represented in ChatMessage[] but still consume the upstream window.
+// Keep a framing/tokenization margin even after counting the serialized tool
+// schemas. An explicit output limit can require a larger reserve.
 const CONTEXT_TARGET_RATIO = 0.85;
+const CONTEXT_FRAMING_RESERVE = 64;
+// Ollama's generic 8k catalog number is a heuristic, not the actual
+// server/model num_ctx. Preserve legacy access when the mandatory policy
+// prompt alone exceeds it, but cap the fallback at a bounded estimate.
+const OLLAMA_HEURISTIC_MAX_INPUT_TOKENS = 32_768;
+// An unknown catalog entry is not permission for unlimited serialization.
+// Apply a defensive preflight ceiling without claiming it is the model's
+// window; actual context metadata takes precedence when available.
+const UNKNOWN_CONTEXT_SAFETY_CAP = 32_768;
+
+function estimateToolSchemaTokens(tools?: ChatToolDefinition[]): number {
+  return tools?.length ? Math.ceil(JSON.stringify(tools).length / ESTIMATED_CHARS_PER_TOKEN) : 0;
+}
 
 function truncateChatMessageContent(message: ChatMessage, maxChars: number): ChatMessage {
-  if (!('content' in message) || message.content.length <= maxChars) return message;
-  const marker = '\n\n[context trimmed: message shortened before provider call]';
-  const safeMax = Math.max(64, maxChars - marker.length);
-  if (message.content.length <= safeMax + marker.length) return message;
-  if (safeMax <= 128) {
-    return { ...message, content: message.content.slice(0, safeMax).trimEnd() + marker };
-  }
-  const headChars = Math.floor(safeMax * 0.65);
-  const tailChars = Math.max(64, safeMax - headChars);
-  return {
-    ...message,
-    content:
-      message.content.slice(0, headChars).trimEnd() +
-      marker +
-      '\n\n' +
-      message.content.slice(-tailChars).trimStart(),
-  };
+  if (message.role !== 'tool' || message.content.length <= maxChars) return message;
+  const marker = '\n\n[context trimmed: message shortened before provider call]\n\n';
+  // Preserve the prompt-boundary envelope emitted by the agent loop. Its
+  // opening and closing markers must not be severed even for a tiny budget.
+  const wrapper = /^(\[tool_result source="[^"\r\n]+"\]\n)([\s\S]*)(\n\[\/tool_result\])$/.exec(
+    message.content,
+  );
+  const prefix = wrapper?.[1] ?? '';
+  const content = wrapper?.[2] ?? message.content;
+  const suffix = wrapper?.[3] ?? '';
+  const available = Math.max(0, maxChars - prefix.length - suffix.length - marker.length);
+  const headChars = Math.floor(available * 0.65);
+  const tailChars = available - headChars;
+  const shortened =
+    prefix +
+    content.slice(0, headChars).trimEnd() +
+    marker +
+    (tailChars > 0 ? content.slice(-tailChars).trimStart() : '') +
+    suffix;
+  return shortened.length < message.content.length ? { ...message, content: shortened } : message;
 }
 
 function enforceContextWindowBeforeProvider(input: {
@@ -737,67 +817,104 @@ function enforceContextWindowBeforeProvider(input: {
   model: string;
   systemPrompt: string;
   messages: ChatMessage[];
+  tools?: ChatToolDefinition[];
+  /** Output limit requested by this provider call, when specified. */
+  outputTokens?: number;
+  rawEnv?: NodeJS.ProcessEnv;
   /** Account limit observed on an earlier turn in this conversation. */
   effectiveContextWindow?: number;
 }): ContextWindowGuardResult {
-  const capability = resolveModelCapabilitySnapshot(input.provider, input.model);
+  const capability = resolveModelCapabilitySnapshot(input.provider, input.model, input.rawEnv);
   const declaredContextWindow = capability?.contextWindowTokens;
   const accountContextWindow =
     typeof input.effectiveContextWindow === 'number' &&
-    Number.isFinite(input.effectiveContextWindow) &&
+    Number.isSafeInteger(input.effectiveContextWindow) &&
     input.effectiveContextWindow > 0
       ? Math.trunc(input.effectiveContextWindow)
       : undefined;
   // An account may narrow the model's declared window but never widen it.
   const contextWindowTokens =
     declaredContextWindow === undefined
-      ? accountContextWindow
+      ? (accountContextWindow ?? UNKNOWN_CONTEXT_SAFETY_CAP)
       : accountContextWindow === undefined
         ? declaredContextWindow
         : Math.min(declaredContextWindow, accountContextWindow);
-  if (!contextWindowTokens || contextWindowTokens <= 0) {
-    return { messages: input.messages, trimmedMessages: 0, truncatedMessages: 0 };
-  }
 
-  const targetTokens = Math.max(512, Math.floor(contextWindowTokens * CONTEXT_TARGET_RATIO));
+  // The local fallback is a deterministic echo, not a model: it consumes user
+  // text rather than the system or tools. Keep its bounded history without
+  // treating its heuristic model window as a real provider request limit.
+  const localFallback = input.provider === 'local-fallback';
+  const outputTokens = localFallback
+    ? 0
+    : providerOutputReservation(
+        input.provider,
+        input.model,
+        input.outputTokens,
+        input.rawEnv ?? process.env,
+      );
+  let targetTokens = Math.max(
+    0,
+    Math.min(
+      Math.floor(contextWindowTokens * CONTEXT_TARGET_RATIO),
+      contextWindowTokens - outputTokens - CONTEXT_FRAMING_RESERVE,
+    ),
+  );
+  const systemTokens = localFallback
+    ? 0
+    : estimatePromptTokens({ systemPrompt: input.systemPrompt });
+  if (
+    input.provider === 'ollama' &&
+    accountContextWindow === undefined &&
+    systemTokens > targetTokens
+  ) {
+    // When the fixed prompt alone exceeds the heuristic, bound the *variable*
+    // user/history/schema budget separately; never invent an observed window.
+    // Once a real account/model limit is known the strict target always wins.
+    targetTokens = Math.min(
+      OLLAMA_HEURISTIC_MAX_INPUT_TOKENS - outputTokens - CONTEXT_FRAMING_RESERVE,
+      systemTokens + targetTokens,
+    );
+  }
   let messages = [...input.messages];
   let trimmedMessages = 0;
   let truncatedMessages = 0;
 
-  const estimate = () => estimatePromptTokens({ systemPrompt: input.systemPrompt, messages });
+  const schemaTokens = localFallback ? 0 : estimateToolSchemaTokens(input.tools);
+  const estimate = () =>
+    estimatePromptTokens({
+      systemPrompt: localFallback ? undefined : input.systemPrompt,
+      messages,
+    }) + schemaTokens;
 
   // Reasoning carries continuation state. Trimming individual messages can
   // break that state or orphan a tool result, so reject protected history intact.
-  if (
-    messages.some(
-      (message) => message.role === 'assistant' && message.reasoning_content !== undefined,
-    ) &&
-    estimate() > targetTokens
-  ) {
+  if (containsProtectedReasoning(messages) && estimate() > targetTokens) {
     throw new AppError(
       'VALIDATION_ERROR',
       'Conversation with reasoning exceeds the estimated context budget; start a shorter conversation',
       400,
+      { source: 'context-window-guard' },
     );
-  }
-
-  while (messages.length > 1 && estimate() > targetTokens) {
-    const dropIndex = messages.findIndex(
-      (message, index) => index < messages.length - 1 && message.role !== 'system',
-    );
-    if (dropIndex < 0) break;
-    messages = [...messages.slice(0, dropIndex), ...messages.slice(dropIndex + 1)];
-    trimmedMessages += 1;
   }
 
   while (estimate() > targetTokens) {
+    const next = dropOldestCompletedTurn(messages);
+    if (!next) break;
+    trimmedMessages += messages.length - next.length;
+    messages = next;
+  }
+
+  while (estimate() > targetTokens) {
+    // A bulky tool result can be shortened with an explicit omission marker,
+    // but its call ID and matching assistant call must remain. Never silently
+    // shorten a user's instruction, system/policy text or tool arguments.
     const candidates = messages
       .map((message, index) => ({ message, index }))
-      .filter(({ message }) => message.role !== 'system' && 'content' in message);
+      .filter(({ message }) => message.role === 'tool' && message.content.length > 128);
     const largest = candidates.sort(
       (a, b) => b.message.content.length - a.message.content.length,
     )[0];
-    if (!largest || largest.message.content.length <= 128) break;
+    if (!largest) break;
 
     const currentTokens = estimate();
     const excessTokens = currentTokens - targetTokens;
@@ -812,11 +929,40 @@ function enforceContextWindowBeforeProvider(input: {
     truncatedMessages += 1;
   }
 
+  if (estimate() > targetTokens) {
+    throw new AppError(
+      'VALIDATION_ERROR',
+      'Active instructions, protected context and tool schemas exceed the estimated context budget; shorten the request or select a larger context window',
+      400,
+      { source: 'context-window-guard' },
+    );
+  }
+
   return { messages, trimmedMessages, truncatedMessages };
+}
+
+function withObservedAccountWindow(
+  systemPrompt: string,
+  provider: string,
+  model: string,
+  observed: number | undefined,
+  rawEnv: NodeJS.ProcessEnv,
+): string {
+  if (typeof observed !== 'number' || !Number.isSafeInteger(observed) || observed < 1)
+    return systemPrompt;
+  const declared = resolveModelCapabilitySnapshot(provider, model, rawEnv)?.contextWindowTokens;
+  const actual = Math.min(declared ?? Number.POSITIVE_INFINITY, Math.floor(observed));
+  return (
+    systemPrompt +
+    '\n\n<runtime_account_context>\n' +
+    `Effective context limit: ${actual} tokens (provider account observation, bounded by the model capability).\n` +
+    'This effective limit supersedes any earlier model context estimate.\n</runtime_account_context>'
+  );
 }
 
 function buildEffectiveSystemPrompt(options: {
   baseSystemPrompt?: string;
+  userPrompt: string;
   availableTools: string[];
   cognitiveContext?: string;
   recalledMemory: Array<{ content: string; score: number }>;
@@ -832,6 +978,7 @@ function buildEffectiveSystemPrompt(options: {
   const basePrompt = base
     ? base
     : buildRuntimeSystemPrompt({
+        userPrompt: options.userPrompt,
         availableTools: options.availableTools,
         cognitiveContext: options.cognitiveContext,
         recalledMemory: options.recalledMemory,
@@ -862,7 +1009,7 @@ function buildEffectiveSystemPrompt(options: {
     const fragment = buildConversationCompactionFragment(options.compactions);
     if (fragment) fragments.push(fragment);
   }
-  if (options.cognitiveContext && options.cognitiveContext.trim().length > 0) {
+  if (base && options.cognitiveContext && options.cognitiveContext.trim().length > 0) {
     fragments.push(buildCognitiveContextFragment(options.cognitiveContext));
   }
 
@@ -879,7 +1026,7 @@ function buildPerTurnIntrospectionFragment(options: {
   if (options.providerLabel || options.modelLabel) {
     const capability =
       options.providerLabel && options.modelLabel
-        ? resolveModelCapabilitySnapshot(options.providerLabel, options.modelLabel)
+        ? resolveModelCapabilitySnapshot(options.providerLabel, options.modelLabel, options.rawEnv)
         : undefined;
     lines.push(
       '<runtime_route>',
@@ -1016,6 +1163,7 @@ async function prepareTextTurn(
     messages: [...(options.messages ?? []), { role: 'user', content: llmUserText }],
     systemPrompt: buildEffectiveSystemPrompt({
       baseSystemPrompt: options.systemPrompt,
+      userPrompt: input,
       availableTools,
       cognitiveContext,
       recalledMemory,
@@ -1119,6 +1267,7 @@ async function prepareMessagesTurn(
     messages: [...messages],
     systemPrompt: buildEffectiveSystemPrompt({
       baseSystemPrompt: options.systemPrompt,
+      userPrompt: originalUserText,
       availableTools,
       cognitiveContext,
       recalledMemory,
@@ -1353,7 +1502,8 @@ async function runTurnRuntimeImpl(options: TurnRuntimeInput): Promise<TurnRuntim
     const normalizedToolExecutor = highRisk
       ? undefined
       : hardenToolExecutor(constrainedTools.toolExecutor, auditSurface);
-    const availableTools = normalizedToolExecutor?.listTools().map((tool) => tool.name) ?? [];
+    const actualTools = normalizedToolExecutor?.listTools() ?? [];
+    const availableTools = actualTools.map((tool) => tool.name);
     const accountContextWindow =
       options.effectiveContextWindow ?? conversationOverlay?.effectiveContextWindow;
     const baseMessages = trimConversationMessages(
@@ -1418,41 +1568,228 @@ async function runTurnRuntimeImpl(options: TurnRuntimeInput): Promise<TurnRuntim
         `\n\nThis Telegram turn can run at most ${options.loopLimits.max_tool_calls} tool calls. ` +
         'Prioritize the requested result and report incomplete work honestly.';
     }
-    const llm = resolveLlm(options, prepared.cognitiveModeContribution);
+    let llm = resolveLlm(options, prepared.cognitiveModeContribution);
+    let fallbackDegradation: DegradationInfo | undefined;
+    let fallbackNotice: string | undefined;
+    let successfulCompletions = 0;
+    let admittedProvider: string | undefined;
     // Phase 2.1 production sprint: circuit breaker — if this provider has
     // tripped recently, fail fast so the cascade falls through to the
     // next tier instead of waiting for another timeout.
     try {
       const { admitProviderCall } = await import('../infra/runtime/circuit-breaker.js');
       admitProviderCall(llm.provider, rawEnvWithTier3);
+      admittedProvider = llm.provider;
     } catch (breakerError) {
       metrics.recordProviderCall(llm.provider, false, Date.now() - startedAt);
       throw breakerError;
     }
-    const contextGuard = enforceContextWindowBeforeProvider({
-      provider: llm.provider,
-      model: llm.model,
-      systemPrompt: prepared.systemPrompt,
-      messages: prepared.messages,
-      effectiveContextWindow: accountContextWindow,
-    });
+    let contextGuard: ContextWindowGuardResult;
+    let latestGuard: ContextWindowGuardResult;
+    let currentAccountWindow = accountContextWindow;
+    const firstSystemPrompt = withObservedAccountWindow(
+      prepared.systemPrompt,
+      llm.provider,
+      llm.model,
+      currentAccountWindow,
+      rawEnvWithTier3,
+    );
+    let latestSystemPrompt = firstSystemPrompt;
+    let latestTools = actualTools;
     let result: Awaited<ReturnType<typeof runAgentLoop>>;
     try {
+      contextGuard = enforceContextWindowBeforeProvider({
+        provider: llm.provider,
+        model: llm.model,
+        systemPrompt: firstSystemPrompt,
+        messages: prepared.messages,
+        tools: actualTools,
+        outputTokens: prepared.cognitiveModeContribution?.maxTokens,
+        rawEnv: rawEnvWithTier3,
+        effectiveContextWindow: currentAccountWindow,
+      });
+      latestGuard = contextGuard;
       result = await runAgentLoop({
-        systemPrompt: prepared.systemPrompt,
+        systemPrompt: firstSystemPrompt,
         messages: contextGuard.messages,
-        llm: { complete: (input) => withProviderBudget({
-          provider: llm.provider, model: llm.model, env: rawEnvWithTier3,
-          input: { system: input.system, messages: input.messages, tools: input.tools },
-          outputTokens: input.maxTokens,
-          invoke: (maxTokens) => llm.llm.complete({ ...input, maxTokens }),
-          usage: (response) => response.usage ? {
-            total: response.usage.totalTokens ??
-              (response.usage.inputTokens !== undefined && response.usage.outputTokens !== undefined
-                ? response.usage.inputTokens + response.usage.outputTokens : undefined),
-            estimated: response.usage.estimated,
-          } : undefined,
-        }) },
+        llm: {
+          complete: async (input) => {
+            // Each continuation can append large tool outputs; use the actual
+            // outgoing schemas and account window observed from previous calls.
+            // Keep the working transcript separate from the provider's window.
+            const requestSystem = withObservedAccountWindow(
+              input.system === firstSystemPrompt ? prepared.systemPrompt : input.system,
+              llm.provider,
+              llm.model,
+              currentAccountWindow,
+              rawEnvWithTier3,
+            );
+            latestGuard = enforceContextWindowBeforeProvider({
+              provider: llm.provider,
+              model: llm.model,
+              systemPrompt: requestSystem,
+              messages: input.messages,
+              tools: input.tools,
+              outputTokens: input.maxTokens,
+              rawEnv: rawEnvWithTier3,
+              effectiveContextWindow: currentAccountWindow,
+            });
+            latestSystemPrompt = requestSystem;
+            latestTools = input.tools ?? [];
+            let response: Awaited<ReturnType<LlmClient['complete']>>;
+            try {
+              response = await withProviderBudget({
+                provider: llm.provider,
+                model: llm.model,
+                env: rawEnvWithTier3,
+                input: {
+                  system: requestSystem,
+                  messages: latestGuard.messages,
+                  tools: input.tools,
+                },
+                outputTokens: input.maxTokens,
+                invoke: (maxTokens) =>
+                  llm.llm.complete({
+                    ...input,
+                    system: requestSystem,
+                    messages: latestGuard.messages,
+                    maxTokens,
+                  }),
+                usage: (response) =>
+                  response.usage
+                    ? {
+                        total:
+                          response.usage.totalTokens ??
+                          (response.usage.inputTokens !== undefined &&
+                          response.usage.outputTokens !== undefined
+                            ? response.usage.inputTokens + response.usage.outputTokens
+                            : undefined),
+                        estimated: response.usage.estimated,
+                      }
+                    : undefined,
+              });
+            } catch (error) {
+              const reason = codexLocalFallbackReason(error);
+              const candidate = options.offlineFallback;
+              if (
+                llm.provider !== 'openai' ||
+                !reason ||
+                !candidate ||
+                candidate.provider.name !== 'ollama' ||
+                !candidate.provider.isConfigured() ||
+                candidate.provider.isLocalEndpoint?.() !== true ||
+                !localFallbackEnabled(rawEnvWithTier3) ||
+                successfulCompletions !== 0 ||
+                !isFreshUserExchange(prepared.messages) ||
+                input.signal?.aborted
+              ) {
+                throw error;
+              }
+
+              // This branch is reached only for an explicitly classified,
+              // pre-result failure. The original turn's preparation occurs
+              // once; no tool execution or model result may be replayed.
+              metrics.recordProviderCall(llm.provider, false, Date.now() - startedAt);
+              try {
+                const { recordProviderOutcome } =
+                  await import('../infra/runtime/circuit-breaker.js');
+                recordProviderOutcome(llm.provider, false, rawEnvWithTier3, Date.now(), {
+                  countAsTrip: false,
+                });
+              } catch {
+                /* best effort; never prevent safe local fallback */
+              }
+              admittedProvider = undefined;
+
+              const fallbackProvider = candidate.provider;
+              llm = resolveLlm({ provider: fallbackProvider, surface: options.surface });
+              currentAccountWindow = undefined; // an OpenAI account limit is not an Ollama limit
+              const localOutput = offlineOutputTokens(input.maxTokens);
+              const localSystem = buildOfflineFallbackPrompt(
+                llm.model,
+                options.offlineSystemPrompt ?? options.systemPrompt,
+              );
+              latestGuard = enforceContextWindowBeforeProvider({
+                provider: llm.provider,
+                model: llm.model,
+                systemPrompt: localSystem,
+                messages: prepared.messages,
+                outputTokens: localOutput,
+                rawEnv: rawEnvWithTier3,
+                // Explicit configured local context: never use the generic
+                // heuristic escape hatch of the ordinary Ollama route.
+                effectiveContextWindow: resolveOllamaContextLimit(rawEnvWithTier3) ?? 2048,
+              });
+              latestSystemPrompt = localSystem;
+              latestTools = [];
+              const { admitProviderCall } = await import('../infra/runtime/circuit-breaker.js');
+              admitProviderCall(llm.provider, rawEnvWithTier3);
+              admittedProvider = llm.provider;
+              fallbackDegradation = {
+                degraded: true,
+                tier: candidate.tier,
+                originalProvider: 'openai',
+                actualProvider: 'ollama',
+                reason,
+              };
+              fallbackNotice = offlineFallbackNotice(reason, llm.model);
+              response = await withProviderBudget({
+                provider: llm.provider,
+                model: llm.model,
+                env: rawEnvWithTier3,
+                input: { system: localSystem, messages: latestGuard.messages },
+                outputTokens: localOutput,
+                invoke: (maxTokens) =>
+                  llm.llm.complete({
+                    system: localSystem,
+                    messages: latestGuard.messages,
+                    maxTokens,
+                    signal: input.signal,
+                  }),
+                usage: (local) =>
+                  local.usage
+                    ? {
+                        total: local.usage.totalTokens,
+                        estimated: local.usage.estimated,
+                      }
+                    : undefined,
+              });
+              if (response.tool_calls?.length) {
+                // No schemas were exposed to the small offline model. Do
+                // not let a hallucinated call reach the original executor.
+                throw new AppError(
+                  'VALIDATION_ERROR',
+                  'Local offline mode cannot execute tools; no action was taken.',
+                  400,
+                );
+              }
+              await emitRuntimeSecurityEvent({
+                action: 'provider.local_failover',
+                status: 'allowed',
+                details: {
+                  from: 'openai',
+                  to: 'ollama',
+                  reason,
+                  tools: 'disabled',
+                  model: llm.model,
+                },
+              }).catch(() => undefined);
+            }
+            successfulCompletions += 1;
+            if (
+              !fallbackDegradation &&
+              typeof response.effectiveContextWindow === 'number' &&
+              Number.isSafeInteger(response.effectiveContextWindow) &&
+              response.effectiveContextWindow > 0
+            ) {
+              currentAccountWindow =
+                currentAccountWindow === undefined
+                  ? response.effectiveContextWindow
+                  : Math.min(currentAccountWindow, response.effectiveContextWindow);
+            }
+            return response;
+          },
+        },
         toolExecutor: normalizedToolExecutor,
         loopLimits: options.loopLimits,
         // A stalled provider must not hold an interactive Telegram turn for
@@ -1497,9 +1834,10 @@ async function runTurnRuntimeImpl(options: TurnRuntimeInput): Promise<TurnRuntim
             error.code === 'PROVIDER_UNAVAILABLE' ||
             error.code === 'PROVIDER_RATE_LIMIT');
         const { recordProviderOutcome } = await import('../infra/runtime/circuit-breaker.js');
-        recordProviderOutcome(llm.provider, false, rawEnvWithTier3, Date.now(), {
-          countAsTrip: isTransient,
-        });
+        if (admittedProvider)
+          recordProviderOutcome(admittedProvider, false, rawEnvWithTier3, Date.now(), {
+            countAsTrip: isTransient,
+          });
       } catch {
         /* breaker recording is best-effort */
       }
@@ -1550,11 +1888,13 @@ async function runTurnRuntimeImpl(options: TurnRuntimeInput): Promise<TurnRuntim
     // Hoisted out of the try{} so the cleanedOutput chain below can
     // splice the warning footer in. Audit failure is non-fatal — `null`
     // means "skip the mutation, still ship the reply".
-    const confabPhase = resolveConfabPhase(rawEnvWithTier3);
+    // Offline has no executable tools, so never allow historical calls to
+    // justify a claim that the current turn performed an action.
+    const confabPhase = fallbackDegradation ? 3 : resolveConfabPhase(rawEnvWithTier3);
     let confabAudit: ConfabAuditResult | null = null;
     if (confabPhase !== 0) {
       try {
-        const toolsCalledInTurn = extractToolsCalled(result.messages);
+        const toolsCalledInTurn = extractToolsCalled(fallbackDegradation ? [] : result.messages);
         confabAudit = detectConfabulationClaims(guarded.output, toolsCalledInTurn);
         if (confabAudit.violations.length > 0) {
           const action =
@@ -1586,7 +1926,17 @@ async function runTurnRuntimeImpl(options: TurnRuntimeInput): Promise<TurnRuntim
       }
     }
 
-    let messages = updateFinalAssistantMessage(result.messages, guarded.output);
+    // The guard controls only the provider projection, not the operator's
+    // history. The real loop retains the exact input objects as its prefix;
+    // restore the pre-guard messages for persistence/continuity. Prior overlay
+    // compaction remains authoritative (prepared.messages is post-overlay).
+    const hasGuardedPrefix =
+      result.messages.length >= contextGuard.messages.length &&
+      contextGuard.messages.every((message, index) => result.messages[index] === message);
+    const fullHistory = hasGuardedPrefix
+      ? [...prepared.messages, ...result.messages.slice(contextGuard.messages.length)]
+      : result.messages;
+    let messages = updateFinalAssistantMessage(fullHistory, guarded.output);
     if (prepared.classification?.risk === 'high') {
       messages = replaceLatestUserMessage(messages, prepared.sessionUserText);
     }
@@ -1647,12 +1997,13 @@ async function runTurnRuntimeImpl(options: TurnRuntimeInput): Promise<TurnRuntim
     const cleanedOutput =
       confabAudit !== null ? appendConfabWarning(baseOutput, confabAudit, confabPhase) : baseOutput;
     const stampedOutput = appendProviderStamp(
-      cleanedOutput,
+      fallbackNotice ? `${cleanedOutput}\n\n${fallbackNotice}` : cleanedOutput,
       llm.provider,
       llm.model,
       rawEnvWithTier3,
     );
 
+    if (fallbackDegradation) messages = updateFinalAssistantMessage(messages, stampedOutput);
     if (options.sendReply) {
       await options.sendReply(stampedOutput);
     }
@@ -1663,6 +2014,7 @@ async function runTurnRuntimeImpl(options: TurnRuntimeInput): Promise<TurnRuntim
           userText: prepared.sessionUserText,
           assistantReply: stampedOutput,
           messages,
+          ...(fallbackDegradation ? { provider: llm.provider, model: llm.model } : {}),
         });
       } catch (error) {
         persistence.sessionUpdated = false;
@@ -1673,19 +2025,33 @@ async function runTurnRuntimeImpl(options: TurnRuntimeInput): Promise<TurnRuntim
     const trimmedMessages =
       Math.max(0, (options.messages ?? []).length - baseMessages.length) +
       contextGuard.trimmedMessages +
-      contextGuard.truncatedMessages;
+      contextGuard.truncatedMessages +
+      (latestGuard === contextGuard
+        ? 0
+        : latestGuard.trimmedMessages + latestGuard.truncatedMessages);
     const buildTurnTelemetrySnapshot = (): RuntimeTelemetry => ({
       ...buildRuntimeTelemetry({
         provider: llm.provider,
         model: llm.model,
-        systemPrompt: prepared.systemPrompt,
-        messages: contextGuard.messages,
+        // Include serialized schemas in telemetry estimation too; nothing
+        // from the estimation input is persisted as prompt text.
+        systemPrompt:
+          latestTools.length > 0
+            ? latestSystemPrompt + '\n\n' + JSON.stringify(latestTools)
+            : latestSystemPrompt,
+        messages: latestGuard.messages,
         usage: result.usage,
-        effectiveContextWindow: result.effectiveContextWindow,
+        effectiveContextWindow: fallbackDegradation
+          ? undefined
+          : (currentAccountWindow ?? result.effectiveContextWindow),
         trimmedMessages,
         compactionCount: conversationOverlay?.compactions?.length ?? 0,
-        degraded: options.providerCascade?.degraded === true || persistence.degraded,
+        degraded:
+          fallbackDegradation !== undefined ||
+          options.providerCascade?.degraded === true ||
+          persistence.degraded,
         degradationReason:
+          fallbackDegradation?.reason ??
           options.providerCascade?.reason ??
           (persistence.errors.length > 0 ? persistence.errors[0] : undefined),
       }),
@@ -1806,8 +2172,9 @@ async function runTurnRuntimeImpl(options: TurnRuntimeInput): Promise<TurnRuntim
       provider: llm.provider,
       model: llm.model,
       timingMs: totalDurationMs,
-      output: guarded.output,
+      output: fallbackDegradation ? stampedOutput : guarded.output,
       messages,
+      ...(fallbackDegradation ? { degradation: fallbackDegradation } : {}),
       haltReason: result.haltReason,
       usage: result.usage,
       telemetry,

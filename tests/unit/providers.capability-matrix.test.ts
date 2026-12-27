@@ -30,6 +30,21 @@ function accountCatalog(models: unknown[]): NodeJS.ProcessEnv {
 }
 
 describe('resolveModelCapabilitySnapshot', () => {
+  test('Ollama configured budget is narrowed by installed metadata, without inventing unknown context', () => {
+    expect(resolveModelCapabilitySnapshot('ollama', 'tiny', {})).toBeUndefined();
+    expect(
+      resolveModelCapabilitySnapshot('ollama', 'tiny', { OLLAMA_NUM_CTX: '4096' })
+        ?.contextWindowTokens,
+    ).toBe(4096);
+    expect(
+      resolveModelCapabilitySnapshot('ollama', 'tiny', { OLLAMA_NUM_CTX: '4096' }, 3072)
+        ?.contextWindowTokens,
+    ).toBe(3072);
+    expect(resolveModelCapabilitySnapshot('ollama', 'tiny', {}, 32768)?.contextWindowTokens).toBe(
+      8192,
+    );
+  });
+
   test('reports MiniMax-M3 as a 1M-context multimodal model', () => {
     expect(resolveModelCapabilitySnapshot('minimax', 'MiniMax-M3')).toMatchObject({
       contextWindowTokens: 1000000,

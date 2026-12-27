@@ -7,35 +7,18 @@
       "schemaVersion": 1,
       "description": "Search the web via Brave Search API (requires BRAVE_API_KEY)",
       "tier": 2,
-      "capabilities": [
-        "network",
-        "read"
-      ],
+      "capabilities": ["network", "read"],
       "effect": {
         "class": "network",
         "sideEffecting": true,
-        "capabilities": [
-          "network",
-          "read"
-        ]
+        "capabilities": ["network", "read"]
       },
-      "surfaces": [
-        "native",
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
-      "executors": [
-        "native-rust",
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
+      "surfaces": ["native", "gateway-mcp", "gateway-inprocess"],
+      "executors": ["native-rust", "gateway-mcp", "gateway-inprocess"],
       "policy": {
         "evaluator": "resolveToolPolicy",
         "tier": 2,
-        "capabilities": [
-          "network",
-          "read"
-        ]
+        "capabilities": ["network", "read"]
       },
       "gatewayHidden": false,
       "deprecated": false,
@@ -64,9 +47,7 @@
             "maxLength": 2
           }
         },
-        "required": [
-          "query"
-        ],
+        "required": ["query"],
         "additionalProperties": false
       },
       "outputSchema": {
@@ -80,30 +61,18 @@
       "schemaVersion": 1,
       "description": "Auto-detect project type and run build (npm, cargo, python)",
       "tier": 2,
-      "capabilities": [
-        "execute"
-      ],
+      "capabilities": ["execute"],
       "effect": {
         "class": "process",
         "sideEffecting": true,
-        "capabilities": [
-          "execute"
-        ]
+        "capabilities": ["execute"]
       },
-      "surfaces": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
-      "executors": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
+      "surfaces": ["gateway-mcp", "gateway-inprocess"],
+      "executors": ["gateway-mcp", "gateway-inprocess"],
       "policy": {
         "evaluator": "resolveToolPolicy",
         "tier": 2,
-        "capabilities": [
-          "execute"
-        ]
+        "capabilities": ["execute"]
       },
       "gatewayHidden": false,
       "deprecated": false,
@@ -120,10 +89,7 @@
           },
           "profile": {
             "type": "string",
-            "enum": [
-              "debug",
-              "release"
-            ]
+            "enum": ["debug", "release"]
           }
         },
         "additionalProperties": false
@@ -139,32 +105,18 @@
       "schemaVersion": 1,
       "description": "Append case entry",
       "tier": 0,
-      "capabilities": [
-        "write"
-      ],
+      "capabilities": ["write"],
       "effect": {
         "class": "mutation",
         "sideEffecting": true,
-        "capabilities": [
-          "write"
-        ]
+        "capabilities": ["write"]
       },
-      "surfaces": [
-        "native",
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
-      "executors": [
-        "native-rust",
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
+      "surfaces": ["native", "gateway-mcp", "gateway-inprocess"],
+      "executors": ["native-rust", "gateway-mcp", "gateway-inprocess"],
       "policy": {
         "evaluator": "resolveToolPolicy",
         "tier": 0,
-        "capabilities": [
-          "write"
-        ]
+        "capabilities": ["write"]
       },
       "gatewayHidden": false,
       "deprecated": false,
@@ -190,9 +142,7 @@
                 ]
               }
             },
-            "required": [
-              "case_type"
-            ],
+            "required": ["case_type"],
             "additionalProperties": {}
           },
           "case_type": {
@@ -276,32 +226,18 @@
       "schemaVersion": 1,
       "description": "Query case graph",
       "tier": 0,
-      "capabilities": [
-        "read"
-      ],
+      "capabilities": ["read"],
       "effect": {
         "class": "read",
         "sideEffecting": false,
-        "capabilities": [
-          "read"
-        ]
+        "capabilities": ["read"]
       },
-      "surfaces": [
-        "native",
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
-      "executors": [
-        "native-rust",
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
+      "surfaces": ["native", "gateway-mcp", "gateway-inprocess"],
+      "executors": ["native-rust", "gateway-mcp", "gateway-inprocess"],
       "policy": {
         "evaluator": "resolveToolPolicy",
         "tier": 0,
-        "capabilities": [
-          "read"
-        ]
+        "capabilities": ["read"]
       },
       "gatewayHidden": false,
       "deprecated": false,
@@ -340,9 +276,7 @@
             "additionalProperties": false
           }
         },
-        "required": [
-          "query"
-        ],
+        "required": ["query"],
         "additionalProperties": false
       },
       "outputSchema": {
@@ -356,32 +290,18 @@
       "schemaVersion": 1,
       "description": "Query raw chain blocks with lightweight filters",
       "tier": 0,
-      "capabilities": [
-        "read"
-      ],
+      "capabilities": ["read"],
       "effect": {
         "class": "read",
         "sideEffecting": false,
-        "capabilities": [
-          "read"
-        ]
+        "capabilities": ["read"]
       },
-      "surfaces": [
-        "native",
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
-      "executors": [
-        "native-rust",
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
+      "surfaces": ["native", "gateway-mcp", "gateway-inprocess"],
+      "executors": ["native-rust", "gateway-mcp", "gateway-inprocess"],
       "policy": {
         "evaluator": "resolveToolPolicy",
         "tier": 0,
-        "capabilities": [
-          "read"
-        ]
+        "capabilities": ["read"]
       },
       "gatewayHidden": false,
       "deprecated": false,
@@ -426,32 +346,18 @@
       "schemaVersion": 1,
       "description": "Verify chain hashes, indexes, and prev-hash links before diagnosing corruption",
       "tier": 0,
-      "capabilities": [
-        "read"
-      ],
+      "capabilities": ["read"],
       "effect": {
         "class": "read",
         "sideEffecting": false,
-        "capabilities": [
-          "read"
-        ]
+        "capabilities": ["read"]
       },
-      "surfaces": [
-        "native",
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
-      "executors": [
-        "native-rust",
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
+      "surfaces": ["native", "gateway-mcp", "gateway-inprocess"],
+      "executors": ["native-rust", "gateway-mcp", "gateway-inprocess"],
       "policy": {
         "evaluator": "resolveToolPolicy",
         "tier": 0,
-        "capabilities": [
-          "read"
-        ]
+        "capabilities": ["read"]
       },
       "gatewayHidden": false,
       "deprecated": false,
@@ -477,35 +383,18 @@
       "schemaVersion": 1,
       "description": "Advisory typed decision via the local BASAL service: choice, yes/no or score with validated probabilities. Classes are supplied in criteria. auto means the caller's confidence threshold passed and the service did not defer or report unvalidated calibration; it grants no tool permissions and guarantees no domain error rate. Re-evaluate thresholds after changing model or backend. Historical CPU calls took 70-140 seconds; use measured latency rather than assuming an interactive response. Requires the separately running local service.",
       "tier": 2,
-      "capabilities": [
-        "network",
-        "read"
-      ],
+      "capabilities": ["network", "read"],
       "effect": {
         "class": "network",
         "sideEffecting": true,
-        "capabilities": [
-          "network",
-          "read"
-        ]
+        "capabilities": ["network", "read"]
       },
-      "surfaces": [
-        "native",
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
-      "executors": [
-        "native-rust",
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
+      "surfaces": ["native", "gateway-mcp", "gateway-inprocess"],
+      "executors": ["native-rust", "gateway-mcp", "gateway-inprocess"],
       "policy": {
         "evaluator": "resolveToolPolicy",
         "tier": 2,
-        "capabilities": [
-          "network",
-          "read"
-        ]
+        "capabilities": ["network", "read"]
       },
       "gatewayHidden": false,
       "deprecated": false,
@@ -547,11 +436,7 @@
           },
           "type": {
             "type": "string",
-            "enum": [
-              "choice",
-              "noul",
-              "score"
-            ]
+            "enum": ["choice", "noul", "score"]
           },
           "threshold": {
             "type": "number",
@@ -571,11 +456,7 @@
             ]
           }
         },
-        "required": [
-          "state",
-          "question",
-          "criteria"
-        ],
+        "required": ["state", "question", "criteria"],
         "additionalProperties": false
       },
       "outputSchema": {
@@ -589,32 +470,18 @@
       "schemaVersion": 1,
       "description": "Read any file on the host (read-only; vault material refused)",
       "tier": 2,
-      "capabilities": [
-        "read"
-      ],
+      "capabilities": ["read"],
       "effect": {
         "class": "read",
         "sideEffecting": false,
-        "capabilities": [
-          "read"
-        ]
+        "capabilities": ["read"]
       },
-      "surfaces": [
-        "native",
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
-      "executors": [
-        "native-rust",
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
+      "surfaces": ["native", "gateway-mcp", "gateway-inprocess"],
+      "executors": ["native-rust", "gateway-mcp", "gateway-inprocess"],
       "policy": {
         "evaluator": "resolveToolPolicy",
         "tier": 2,
-        "capabilities": [
-          "read"
-        ]
+        "capabilities": ["read"]
       },
       "gatewayHidden": false,
       "deprecated": false,
@@ -643,9 +510,7 @@
             "maximum": 2000
           }
         },
-        "required": [
-          "path"
-        ],
+        "required": ["path"],
         "additionalProperties": false
       },
       "outputSchema": {
@@ -659,30 +524,18 @@
       "schemaVersion": 1,
       "description": "Switch cognitive mode (A–E). Requires operator passphrase.",
       "tier": 2,
-      "capabilities": [
-        "write"
-      ],
+      "capabilities": ["write"],
       "effect": {
         "class": "mutation",
         "sideEffecting": true,
-        "capabilities": [
-          "write"
-        ]
+        "capabilities": ["write"]
       },
-      "surfaces": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
-      "executors": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
+      "surfaces": ["gateway-mcp", "gateway-inprocess"],
+      "executors": ["gateway-mcp", "gateway-inprocess"],
       "policy": {
         "evaluator": "resolveToolPolicy",
         "tier": 2,
-        "capabilities": [
-          "write"
-        ]
+        "capabilities": ["write"]
       },
       "gatewayHidden": false,
       "deprecated": false,
@@ -693,21 +546,13 @@
         "properties": {
           "mode": {
             "type": "string",
-            "enum": [
-              "A",
-              "B",
-              "C",
-              "D",
-              "E"
-            ]
+            "enum": ["A", "B", "C", "D", "E"]
           },
           "passphrase": {
             "type": "string"
           }
         },
-        "required": [
-          "mode"
-        ],
+        "required": ["mode"],
         "additionalProperties": false
       },
       "outputSchema": {
@@ -721,30 +566,18 @@
       "schemaVersion": 1,
       "description": "Re-read .env and hot-swap mutable fields",
       "tier": 2,
-      "capabilities": [
-        "write"
-      ],
+      "capabilities": ["write"],
       "effect": {
         "class": "mutation",
         "sideEffecting": true,
-        "capabilities": [
-          "write"
-        ]
+        "capabilities": ["write"]
       },
-      "surfaces": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
-      "executors": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
+      "surfaces": ["gateway-mcp", "gateway-inprocess"],
+      "executors": ["gateway-mcp", "gateway-inprocess"],
       "policy": {
         "evaluator": "resolveToolPolicy",
         "tier": 2,
-        "capabilities": [
-          "write"
-        ]
+        "capabilities": ["write"]
       },
       "gatewayHidden": false,
       "deprecated": false,
@@ -766,30 +599,18 @@
       "schemaVersion": 1,
       "description": "Set a single config key/value. Cold fields refuse; secret fields require operator passphrase.",
       "tier": 2,
-      "capabilities": [
-        "write"
-      ],
+      "capabilities": ["write"],
       "effect": {
         "class": "mutation",
         "sideEffecting": true,
-        "capabilities": [
-          "write"
-        ]
+        "capabilities": ["write"]
       },
-      "surfaces": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
-      "executors": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
+      "surfaces": ["gateway-mcp", "gateway-inprocess"],
+      "executors": ["gateway-mcp", "gateway-inprocess"],
       "policy": {
         "evaluator": "resolveToolPolicy",
         "tier": 2,
-        "capabilities": [
-          "write"
-        ]
+        "capabilities": ["write"]
       },
       "gatewayHidden": false,
       "deprecated": false,
@@ -809,10 +630,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "key",
-          "value"
-        ],
+        "required": ["key", "value"],
         "additionalProperties": false
       },
       "outputSchema": {
@@ -826,30 +644,18 @@
       "schemaVersion": 1,
       "description": "Show current runtime config (redacted)",
       "tier": 0,
-      "capabilities": [
-        "read"
-      ],
+      "capabilities": ["read"],
       "effect": {
         "class": "read",
         "sideEffecting": false,
-        "capabilities": [
-          "read"
-        ]
+        "capabilities": ["read"]
       },
-      "surfaces": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
-      "executors": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
+      "surfaces": ["gateway-mcp", "gateway-inprocess"],
+      "executors": ["gateway-mcp", "gateway-inprocess"],
       "policy": {
         "evaluator": "resolveToolPolicy",
         "tier": 0,
-        "capabilities": [
-          "read"
-        ]
+        "capabilities": ["read"]
       },
       "gatewayHidden": false,
       "deprecated": false,
@@ -875,30 +681,18 @@
       "schemaVersion": 1,
       "description": "Inspect provider credential configuration and vault metadata without decrypting or contacting the provider",
       "tier": 0,
-      "capabilities": [
-        "read"
-      ],
+      "capabilities": ["read"],
       "effect": {
         "class": "read",
         "sideEffecting": false,
-        "capabilities": [
-          "read"
-        ]
+        "capabilities": ["read"]
       },
-      "surfaces": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
-      "executors": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
+      "surfaces": ["gateway-mcp", "gateway-inprocess"],
+      "executors": ["gateway-mcp", "gateway-inprocess"],
       "policy": {
         "evaluator": "resolveToolPolicy",
         "tier": 0,
-        "capabilities": [
-          "read"
-        ]
+        "capabilities": ["read"]
       },
       "gatewayHidden": false,
       "deprecated": false,
@@ -909,17 +703,10 @@
         "properties": {
           "provider": {
             "type": "string",
-            "enum": [
-              "minimax",
-              "anthropic",
-              "deepseek",
-              "glm"
-            ]
+            "enum": ["minimax", "anthropic", "deepseek", "glm"]
           }
         },
-        "required": [
-          "provider"
-        ],
+        "required": ["provider"],
         "additionalProperties": false
       },
       "outputSchema": {
@@ -933,30 +720,18 @@
       "schemaVersion": 1,
       "description": "Probe the configured provider credential locally (decrypt/authenticate state) without any network request",
       "tier": 1,
-      "capabilities": [
-        "read"
-      ],
+      "capabilities": ["read"],
       "effect": {
         "class": "read",
         "sideEffecting": false,
-        "capabilities": [
-          "read"
-        ]
+        "capabilities": ["read"]
       },
-      "surfaces": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
-      "executors": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
+      "surfaces": ["gateway-mcp", "gateway-inprocess"],
+      "executors": ["gateway-mcp", "gateway-inprocess"],
       "policy": {
         "evaluator": "resolveToolPolicy",
         "tier": 1,
-        "capabilities": [
-          "read"
-        ]
+        "capabilities": ["read"]
       },
       "gatewayHidden": false,
       "deprecated": false,
@@ -967,17 +742,10 @@
         "properties": {
           "provider": {
             "type": "string",
-            "enum": [
-              "minimax",
-              "anthropic",
-              "deepseek",
-              "glm"
-            ]
+            "enum": ["minimax", "anthropic", "deepseek", "glm"]
           }
         },
-        "required": [
-          "provider"
-        ],
+        "required": ["provider"],
         "additionalProperties": false
       },
       "outputSchema": {
@@ -991,33 +759,18 @@
       "schemaVersion": 1,
       "description": "Manage scheduled tasks (list, add, remove, enable, disable)",
       "tier": 2,
-      "capabilities": [
-        "execute",
-        "write"
-      ],
+      "capabilities": ["execute", "write"],
       "effect": {
         "class": "process",
         "sideEffecting": true,
-        "capabilities": [
-          "execute",
-          "write"
-        ]
+        "capabilities": ["execute", "write"]
       },
-      "surfaces": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
-      "executors": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
+      "surfaces": ["gateway-mcp", "gateway-inprocess"],
+      "executors": ["gateway-mcp", "gateway-inprocess"],
       "policy": {
         "evaluator": "resolveToolPolicy",
         "tier": 2,
-        "capabilities": [
-          "execute",
-          "write"
-        ]
+        "capabilities": ["execute", "write"]
       },
       "gatewayHidden": false,
       "deprecated": false,
@@ -1028,13 +781,7 @@
         "properties": {
           "action": {
             "type": "string",
-            "enum": [
-              "list",
-              "add",
-              "remove",
-              "enable",
-              "disable"
-            ]
+            "enum": ["list", "add", "remove", "enable", "disable"]
           },
           "cron": {
             "type": "string"
@@ -1044,23 +791,14 @@
           },
           "taskType": {
             "type": "string",
-            "enum": [
-              "shell",
-              "reflection",
-              "git-pull-build",
-              "builtin",
-              "http"
-            ]
+            "enum": ["shell", "reflection", "git-pull-build", "builtin", "http"]
           },
           "timezone": {
             "type": "string"
           },
           "period": {
             "type": "string",
-            "enum": [
-              "daily",
-              "weekly"
-            ]
+            "enum": ["daily", "weekly"]
           },
           "job": {
             "type": "string",
@@ -1085,9 +823,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "action"
-        ],
+        "required": ["action"],
         "additionalProperties": false
       },
       "outputSchema": {
@@ -1101,31 +837,18 @@
       "schemaVersion": 1,
       "description": "Manage cron script files (list, add, remove, enable, disable)",
       "tier": 2,
-      "capabilities": [
-        "execute",
-        "write"
-      ],
+      "capabilities": ["execute", "write"],
       "effect": {
         "class": "process",
         "sideEffecting": true,
-        "capabilities": [
-          "execute",
-          "write"
-        ]
+        "capabilities": ["execute", "write"]
       },
-      "surfaces": [
-        "native"
-      ],
-      "executors": [
-        "native-rust"
-      ],
+      "surfaces": ["native"],
+      "executors": ["native-rust"],
       "policy": {
         "evaluator": "resolveToolPolicy",
         "tier": 2,
-        "capabilities": [
-          "execute",
-          "write"
-        ]
+        "capabilities": ["execute", "write"]
       },
       "gatewayHidden": true,
       "deprecated": false,
@@ -1136,13 +859,7 @@
         "properties": {
           "action": {
             "type": "string",
-            "enum": [
-              "list",
-              "add",
-              "remove",
-              "enable",
-              "disable"
-            ]
+            "enum": ["list", "add", "remove", "enable", "disable"]
           },
           "cron": {
             "type": "string"
@@ -1154,9 +871,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "action"
-        ],
+        "required": ["action"],
         "additionalProperties": false
       },
       "outputSchema": {
@@ -1170,33 +885,18 @@
       "schemaVersion": 1,
       "description": "Query and manage SQLite databases inside ~/memphis/",
       "tier": 2,
-      "capabilities": [
-        "read",
-        "write"
-      ],
+      "capabilities": ["read", "write"],
       "effect": {
         "class": "mutation",
         "sideEffecting": true,
-        "capabilities": [
-          "read",
-          "write"
-        ]
+        "capabilities": ["read", "write"]
       },
-      "surfaces": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
-      "executors": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
+      "surfaces": ["gateway-mcp", "gateway-inprocess"],
+      "executors": ["gateway-mcp", "gateway-inprocess"],
       "policy": {
         "evaluator": "resolveToolPolicy",
         "tier": 2,
-        "capabilities": [
-          "read",
-          "write"
-        ]
+        "capabilities": ["read", "write"]
       },
       "gatewayHidden": false,
       "deprecated": false,
@@ -1207,12 +907,7 @@
         "properties": {
           "action": {
             "type": "string",
-            "enum": [
-              "query",
-              "execute",
-              "tables",
-              "schema"
-            ]
+            "enum": ["query", "execute", "tables", "schema"]
           },
           "sql": {
             "type": "string"
@@ -1221,9 +916,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "action"
-        ],
+        "required": ["action"],
         "additionalProperties": false
       },
       "outputSchema": {
@@ -1237,32 +930,18 @@
       "schemaVersion": 1,
       "description": "Record decisions",
       "tier": 0,
-      "capabilities": [
-        "write"
-      ],
+      "capabilities": ["write"],
       "effect": {
         "class": "mutation",
         "sideEffecting": true,
-        "capabilities": [
-          "write"
-        ]
+        "capabilities": ["write"]
       },
-      "surfaces": [
-        "native",
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
-      "executors": [
-        "native-rust",
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
+      "surfaces": ["native", "gateway-mcp", "gateway-inprocess"],
+      "executors": ["native-rust", "gateway-mcp", "gateway-inprocess"],
       "policy": {
         "evaluator": "resolveToolPolicy",
         "tier": 0,
-        "capabilities": [
-          "write"
-        ]
+        "capabilities": ["write"]
       },
       "gatewayHidden": false,
       "deprecated": false,
@@ -1283,10 +962,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "title",
-          "choice"
-        ],
+        "required": ["title", "choice"],
         "additionalProperties": false
       },
       "outputSchema": {
@@ -1298,38 +974,20 @@
     {
       "name": "memphis_deploy",
       "schemaVersion": 1,
-      "description": "Run Memphis deploy, health, and rollback workflows with snapshots and post-checks",
+      "description": "Plan deploy and check health; mutating deployment and rollback are disabled without transactional recovery",
       "tier": 2,
-      "capabilities": [
-        "execute",
-        "network",
-        "write"
-      ],
+      "capabilities": ["execute", "network", "write"],
       "effect": {
         "class": "process",
         "sideEffecting": true,
-        "capabilities": [
-          "execute",
-          "network",
-          "write"
-        ]
+        "capabilities": ["execute", "network", "write"]
       },
-      "surfaces": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
-      "executors": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
+      "surfaces": ["gateway-mcp", "gateway-inprocess"],
+      "executors": ["gateway-mcp", "gateway-inprocess"],
       "policy": {
         "evaluator": "resolveToolPolicy",
         "tier": 2,
-        "capabilities": [
-          "execute",
-          "network",
-          "write"
-        ]
+        "capabilities": ["execute", "network", "write"]
       },
       "gatewayHidden": false,
       "deprecated": false,
@@ -1340,19 +998,11 @@
         "properties": {
           "action": {
             "type": "string",
-            "enum": [
-              "run",
-              "health",
-              "rollback"
-            ]
+            "enum": ["run", "health", "rollback"]
           },
           "profile": {
             "type": "string",
-            "enum": [
-              "local-service",
-              "build-only",
-              "custom"
-            ]
+            "enum": ["local-service", "build-only", "custom"]
           },
           "buildCommand": {
             "type": "string"
@@ -1365,13 +1015,7 @@
           },
           "testSuite": {
             "type": "string",
-            "enum": [
-              "ts",
-              "rust",
-              "lint",
-              "typecheck",
-              "all"
-            ]
+            "enum": ["ts", "rust", "lint", "typecheck", "all"]
           },
           "deep": {
             "type": "boolean"
@@ -1398,32 +1042,18 @@
       "schemaVersion": 1,
       "description": "Execute shell command",
       "tier": 2,
-      "capabilities": [
-        "execute"
-      ],
+      "capabilities": ["execute"],
       "effect": {
         "class": "process",
         "sideEffecting": true,
-        "capabilities": [
-          "execute"
-        ]
+        "capabilities": ["execute"]
       },
-      "surfaces": [
-        "native",
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
-      "executors": [
-        "native-rust",
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
+      "surfaces": ["native", "gateway-mcp", "gateway-inprocess"],
+      "executors": ["native-rust", "gateway-mcp", "gateway-inprocess"],
       "policy": {
         "evaluator": "resolveToolPolicy",
         "tier": 2,
-        "capabilities": [
-          "execute"
-        ]
+        "capabilities": ["execute"]
       },
       "gatewayHidden": false,
       "deprecated": false,
@@ -1440,9 +1070,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "command"
-        ],
+        "required": ["command"],
         "additionalProperties": false
       },
       "outputSchema": {
@@ -1456,30 +1084,18 @@
       "schemaVersion": 1,
       "description": "Pre-exec analysis: parse a command and predict its side-effects without running it",
       "tier": 1,
-      "capabilities": [
-        "read"
-      ],
+      "capabilities": ["read"],
       "effect": {
         "class": "read",
         "sideEffecting": false,
-        "capabilities": [
-          "read"
-        ]
+        "capabilities": ["read"]
       },
-      "surfaces": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
-      "executors": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
+      "surfaces": ["gateway-mcp", "gateway-inprocess"],
+      "executors": ["gateway-mcp", "gateway-inprocess"],
       "policy": {
         "evaluator": "resolveToolPolicy",
         "tier": 1,
-        "capabilities": [
-          "read"
-        ]
+        "capabilities": ["read"]
       },
       "gatewayHidden": false,
       "deprecated": false,
@@ -1496,9 +1112,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "command"
-        ],
+        "required": ["command"],
         "additionalProperties": false
       },
       "outputSchema": {
@@ -1512,30 +1126,18 @@
       "schemaVersion": 1,
       "description": "Filesystem operations: copy, move, delete, mkdir, stat (sandboxed to ~/memphis/)",
       "tier": 2,
-      "capabilities": [
-        "write"
-      ],
+      "capabilities": ["write"],
       "effect": {
         "class": "mutation",
         "sideEffecting": true,
-        "capabilities": [
-          "write"
-        ]
+        "capabilities": ["write"]
       },
-      "surfaces": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
-      "executors": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
+      "surfaces": ["gateway-mcp", "gateway-inprocess"],
+      "executors": ["gateway-mcp", "gateway-inprocess"],
       "policy": {
         "evaluator": "resolveToolPolicy",
         "tier": 2,
-        "capabilities": [
-          "write"
-        ]
+        "capabilities": ["write"]
       },
       "gatewayHidden": false,
       "deprecated": false,
@@ -1546,13 +1148,7 @@
         "properties": {
           "operation": {
             "type": "string",
-            "enum": [
-              "copy",
-              "move",
-              "delete",
-              "mkdir",
-              "stat"
-            ]
+            "enum": ["copy", "move", "delete", "mkdir", "stat"]
           },
           "source": {
             "type": "string",
@@ -1565,10 +1161,7 @@
             "type": "boolean"
           }
         },
-        "required": [
-          "operation",
-          "source"
-        ],
+        "required": ["operation", "source"],
         "additionalProperties": false
       },
       "outputSchema": {
@@ -1582,30 +1175,18 @@
       "schemaVersion": 1,
       "description": "Write or append to files inside ~/memphis/ (blocks sensitive paths)",
       "tier": 2,
-      "capabilities": [
-        "write"
-      ],
+      "capabilities": ["write"],
       "effect": {
         "class": "mutation",
         "sideEffecting": true,
-        "capabilities": [
-          "write"
-        ]
+        "capabilities": ["write"]
       },
-      "surfaces": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
-      "executors": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
+      "surfaces": ["gateway-mcp", "gateway-inprocess"],
+      "executors": ["gateway-mcp", "gateway-inprocess"],
       "policy": {
         "evaluator": "resolveToolPolicy",
         "tier": 2,
-        "capabilities": [
-          "write"
-        ]
+        "capabilities": ["write"]
       },
       "gatewayHidden": false,
       "deprecated": false,
@@ -1623,20 +1204,13 @@
           },
           "mode": {
             "type": "string",
-            "enum": [
-              "write",
-              "append",
-              "overwrite"
-            ]
+            "enum": ["write", "append", "overwrite"]
           },
           "createDirs": {
             "type": "boolean"
           }
         },
-        "required": [
-          "path",
-          "content"
-        ],
+        "required": ["path", "content"],
         "additionalProperties": false
       },
       "outputSchema": {
@@ -1650,35 +1224,18 @@
       "schemaVersion": 1,
       "description": "Git operations — all tier 2",
       "tier": 2,
-      "capabilities": [
-        "read",
-        "write"
-      ],
+      "capabilities": ["read", "write"],
       "effect": {
         "class": "mutation",
         "sideEffecting": true,
-        "capabilities": [
-          "read",
-          "write"
-        ]
+        "capabilities": ["read", "write"]
       },
-      "surfaces": [
-        "native",
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
-      "executors": [
-        "native-rust",
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
+      "surfaces": ["native", "gateway-mcp", "gateway-inprocess"],
+      "executors": ["native-rust", "gateway-mcp", "gateway-inprocess"],
       "policy": {
         "evaluator": "resolveToolPolicy",
         "tier": 2,
-        "capabilities": [
-          "read",
-          "write"
-        ]
+        "capabilities": ["read", "write"]
       },
       "gatewayHidden": false,
       "deprecated": false,
@@ -1698,9 +1255,7 @@
             }
           }
         },
-        "required": [
-          "subcommand"
-        ],
+        "required": ["subcommand"],
         "additionalProperties": false
       },
       "outputSchema": {
@@ -1714,32 +1269,18 @@
       "schemaVersion": 1,
       "description": "Find files by glob pattern (fd or find)",
       "tier": 2,
-      "capabilities": [
-        "read"
-      ],
+      "capabilities": ["read"],
       "effect": {
         "class": "read",
         "sideEffecting": false,
-        "capabilities": [
-          "read"
-        ]
+        "capabilities": ["read"]
       },
-      "surfaces": [
-        "native",
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
-      "executors": [
-        "native-rust",
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
+      "surfaces": ["native", "gateway-mcp", "gateway-inprocess"],
+      "executors": ["native-rust", "gateway-mcp", "gateway-inprocess"],
       "policy": {
         "evaluator": "resolveToolPolicy",
         "tier": 2,
-        "capabilities": [
-          "read"
-        ]
+        "capabilities": ["read"]
       },
       "gatewayHidden": false,
       "deprecated": false,
@@ -1761,9 +1302,7 @@
             "maximum": 500
           }
         },
-        "required": [
-          "pattern"
-        ],
+        "required": ["pattern"],
         "additionalProperties": false
       },
       "outputSchema": {
@@ -1777,32 +1316,18 @@
       "schemaVersion": 1,
       "description": "Search code using regex patterns (ripgrep or grep)",
       "tier": 2,
-      "capabilities": [
-        "read"
-      ],
+      "capabilities": ["read"],
       "effect": {
         "class": "read",
         "sideEffecting": false,
-        "capabilities": [
-          "read"
-        ]
+        "capabilities": ["read"]
       },
-      "surfaces": [
-        "native",
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
-      "executors": [
-        "native-rust",
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
+      "surfaces": ["native", "gateway-mcp", "gateway-inprocess"],
+      "executors": ["native-rust", "gateway-mcp", "gateway-inprocess"],
       "policy": {
         "evaluator": "resolveToolPolicy",
         "tier": 2,
-        "capabilities": [
-          "read"
-        ]
+        "capabilities": ["read"]
       },
       "gatewayHidden": false,
       "deprecated": false,
@@ -1835,9 +1360,7 @@
             "type": "boolean"
           }
         },
-        "required": [
-          "pattern"
-        ],
+        "required": ["pattern"],
         "additionalProperties": false
       },
       "outputSchema": {
@@ -1851,32 +1374,18 @@
       "schemaVersion": 1,
       "description": "Check runtime health",
       "tier": 0,
-      "capabilities": [
-        "read"
-      ],
+      "capabilities": ["read"],
       "effect": {
         "class": "read",
         "sideEffecting": false,
-        "capabilities": [
-          "read"
-        ]
+        "capabilities": ["read"]
       },
-      "surfaces": [
-        "native",
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
-      "executors": [
-        "native-rust",
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
+      "surfaces": ["native", "gateway-mcp", "gateway-inprocess"],
+      "executors": ["native-rust", "gateway-mcp", "gateway-inprocess"],
       "policy": {
         "evaluator": "resolveToolPolicy",
         "tier": 0,
-        "capabilities": [
-          "read"
-        ]
+        "capabilities": ["read"]
       },
       "gatewayHidden": false,
       "deprecated": false,
@@ -1898,30 +1407,18 @@
       "schemaVersion": 1,
       "description": "HTTP health checks against one or more targets",
       "tier": 1,
-      "capabilities": [
-        "network"
-      ],
+      "capabilities": ["network"],
       "effect": {
         "class": "network",
         "sideEffecting": true,
-        "capabilities": [
-          "network"
-        ]
+        "capabilities": ["network"]
       },
-      "surfaces": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
-      "executors": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
+      "surfaces": ["gateway-mcp", "gateway-inprocess"],
+      "executors": ["gateway-mcp", "gateway-inprocess"],
       "policy": {
         "evaluator": "resolveToolPolicy",
         "tier": 1,
-        "capabilities": [
-          "network"
-        ]
+        "capabilities": ["network"]
       },
       "gatewayHidden": false,
       "deprecated": false,
@@ -1951,16 +1448,12 @@
                   "maximum": 9007199254740991
                 }
               },
-              "required": [
-                "url"
-              ],
+              "required": ["url"],
               "additionalProperties": false
             }
           }
         },
-        "required": [
-          "targets"
-        ],
+        "required": ["targets"],
         "additionalProperties": false
       },
       "outputSchema": {
@@ -1974,32 +1467,18 @@
       "schemaVersion": 1,
       "description": "Save entries to journal chain",
       "tier": 0,
-      "capabilities": [
-        "write"
-      ],
+      "capabilities": ["write"],
       "effect": {
         "class": "mutation",
         "sideEffecting": true,
-        "capabilities": [
-          "write"
-        ]
+        "capabilities": ["write"]
       },
-      "surfaces": [
-        "native",
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
-      "executors": [
-        "native-rust",
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
+      "surfaces": ["native", "gateway-mcp", "gateway-inprocess"],
+      "executors": ["native-rust", "gateway-mcp", "gateway-inprocess"],
       "policy": {
         "evaluator": "resolveToolPolicy",
         "tier": 0,
-        "capabilities": [
-          "write"
-        ]
+        "capabilities": ["write"]
       },
       "gatewayHidden": false,
       "deprecated": false,
@@ -2019,9 +1498,7 @@
             }
           }
         },
-        "required": [
-          "content"
-        ],
+        "required": ["content"],
         "additionalProperties": false
       },
       "outputSchema": {
@@ -2035,30 +1512,18 @@
       "schemaVersion": 1,
       "description": "Run Kartograf inference on a text — returns a 256-d embedding plus zone classification across the 12 canonical chain slots. Requires an installed checkpoint (`memphis kartograf install`) and MEMPHIS_KARTOGRAF_ENABLE=1. When the runtime is disabled or no checkpoint is staged, returns a structured error rather than silently degrading to zero vectors.",
       "tier": 1,
-      "capabilities": [
-        "read"
-      ],
+      "capabilities": ["read"],
       "effect": {
         "class": "read",
         "sideEffecting": false,
-        "capabilities": [
-          "read"
-        ]
+        "capabilities": ["read"]
       },
-      "surfaces": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
-      "executors": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
+      "surfaces": ["gateway-mcp", "gateway-inprocess"],
+      "executors": ["gateway-mcp", "gateway-inprocess"],
       "policy": {
         "evaluator": "resolveToolPolicy",
         "tier": 1,
-        "capabilities": [
-          "read"
-        ]
+        "capabilities": ["read"]
       },
       "gatewayHidden": false,
       "deprecated": false,
@@ -2078,9 +1543,7 @@
             "maximum": 12
           }
         },
-        "required": [
-          "query"
-        ],
+        "required": ["query"],
         "additionalProperties": false
       },
       "outputSchema": {
@@ -2094,30 +1557,18 @@
       "schemaVersion": 1,
       "description": "Loop enforcement",
       "tier": 0,
-      "capabilities": [
-        "read"
-      ],
+      "capabilities": ["read"],
       "effect": {
         "class": "read",
         "sideEffecting": false,
-        "capabilities": [
-          "read"
-        ]
+        "capabilities": ["read"]
       },
-      "surfaces": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
-      "executors": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
+      "surfaces": ["gateway-mcp", "gateway-inprocess"],
+      "executors": ["gateway-mcp", "gateway-inprocess"],
       "policy": {
         "evaluator": "resolveToolPolicy",
         "tier": 0,
-        "capabilities": [
-          "read"
-        ]
+        "capabilities": ["read"]
       },
       "gatewayHidden": false,
       "deprecated": false,
@@ -2153,20 +1604,10 @@
                 "type": "boolean"
               },
               "halt_reason": {
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": ["string", "null"]
               }
             },
-            "required": [
-              "steps",
-              "tool_calls",
-              "wait_ms",
-              "errors",
-              "completed",
-              "halt_reason"
-            ],
+            "required": ["steps", "tool_calls", "wait_ms", "errors", "completed", "halt_reason"],
             "additionalProperties": false
           },
           "action": {
@@ -2174,12 +1615,7 @@
             "properties": {
               "type": {
                 "type": "string",
-                "enum": [
-                  "tool_call",
-                  "wait",
-                  "complete",
-                  "error"
-                ]
+                "enum": ["tool_call", "wait", "complete", "error"]
               },
               "data": {
                 "type": "object",
@@ -2189,10 +1625,7 @@
                 "additionalProperties": {}
               }
             },
-            "required": [
-              "type",
-              "data"
-            ],
+            "required": ["type", "data"],
             "additionalProperties": false
           },
           "limits": {
@@ -2209,17 +1642,11 @@
                 "maximum": 9007199254740991
               }
             },
-            "required": [
-              "max_steps",
-              "max_tool_calls"
-            ],
+            "required": ["max_steps", "max_tool_calls"],
             "additionalProperties": false
           }
         },
-        "required": [
-          "state",
-          "action"
-        ],
+        "required": ["state", "action"],
         "additionalProperties": false
       },
       "outputSchema": {
@@ -2233,33 +1660,18 @@
       "schemaVersion": 1,
       "description": "Read status or add entries to the local LR Dashboard SQLite store",
       "tier": 0,
-      "capabilities": [
-        "read",
-        "write"
-      ],
+      "capabilities": ["read", "write"],
       "effect": {
         "class": "mutation",
         "sideEffecting": true,
-        "capabilities": [
-          "read",
-          "write"
-        ]
+        "capabilities": ["read", "write"]
       },
-      "surfaces": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
-      "executors": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
+      "surfaces": ["gateway-mcp", "gateway-inprocess"],
+      "executors": ["gateway-mcp", "gateway-inprocess"],
       "policy": {
         "evaluator": "resolveToolPolicy",
         "tier": 0,
-        "capabilities": [
-          "read",
-          "write"
-        ]
+        "capabilities": ["read", "write"]
       },
       "gatewayHidden": false,
       "deprecated": false,
@@ -2271,10 +1683,7 @@
           "action": {
             "default": "status",
             "type": "string",
-            "enum": [
-              "status",
-              "add_entry"
-            ]
+            "enum": ["status", "add_entry"]
           },
           "measuredAt": {
             "type": "string",
@@ -2318,36 +1727,18 @@
       "schemaVersion": 1,
       "description": "Ingest a media file (audio/image) — transcribe + describe via local LLM, write to chains",
       "tier": 2,
-      "capabilities": [
-        "network",
-        "read",
-        "write"
-      ],
+      "capabilities": ["network", "read", "write"],
       "effect": {
         "class": "mutation",
         "sideEffecting": true,
-        "capabilities": [
-          "network",
-          "read",
-          "write"
-        ]
+        "capabilities": ["network", "read", "write"]
       },
-      "surfaces": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
-      "executors": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
+      "surfaces": ["gateway-mcp", "gateway-inprocess"],
+      "executors": ["gateway-mcp", "gateway-inprocess"],
       "policy": {
         "evaluator": "resolveToolPolicy",
         "tier": 2,
-        "capabilities": [
-          "network",
-          "read",
-          "write"
-        ]
+        "capabilities": ["network", "read", "write"]
       },
       "gatewayHidden": false,
       "deprecated": false,
@@ -2362,20 +1753,13 @@
           },
           "type": {
             "type": "string",
-            "enum": [
-              "audio",
-              "image",
-              "video",
-              "auto"
-            ]
+            "enum": ["audio", "image", "video", "auto"]
           },
           "dryRun": {
             "type": "boolean"
           }
         },
-        "required": [
-          "path"
-        ],
+        "required": ["path"],
         "additionalProperties": false
       },
       "outputSchema": {
@@ -2389,33 +1773,18 @@
       "schemaVersion": 1,
       "description": "Generate or query an asynchronous MiniMax-H3 video task",
       "tier": 2,
-      "capabilities": [
-        "network",
-        "write"
-      ],
+      "capabilities": ["network", "write"],
       "effect": {
         "class": "mutation",
         "sideEffecting": true,
-        "capabilities": [
-          "network",
-          "write"
-        ]
+        "capabilities": ["network", "write"]
       },
-      "surfaces": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
-      "executors": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
+      "surfaces": ["gateway-mcp", "gateway-inprocess"],
+      "executors": ["gateway-mcp", "gateway-inprocess"],
       "policy": {
         "evaluator": "resolveToolPolicy",
         "tier": 2,
-        "capabilities": [
-          "network",
-          "write"
-        ]
+        "capabilities": ["network", "write"]
       },
       "gatewayHidden": false,
       "deprecated": false,
@@ -2426,10 +1795,7 @@
         "properties": {
           "action": {
             "type": "string",
-            "enum": [
-              "create",
-              "query"
-            ]
+            "enum": ["create", "query"]
           },
           "prompt": {
             "type": "string",
@@ -2447,10 +1813,7 @@
           },
           "resolution": {
             "type": "string",
-            "enum": [
-              "768P",
-              "2K"
-            ]
+            "enum": ["768P", "2K"]
           },
           "ratio": {
             "type": "string",
@@ -2458,9 +1821,7 @@
             "maxLength": 16
           }
         },
-        "required": [
-          "action"
-        ],
+        "required": ["action"],
         "additionalProperties": false
       },
       "outputSchema": {
@@ -2474,30 +1835,18 @@
       "schemaVersion": 1,
       "description": "Package manager operations (npm, cargo, apt, pip)",
       "tier": 2,
-      "capabilities": [
-        "execute"
-      ],
+      "capabilities": ["execute"],
       "effect": {
         "class": "process",
         "sideEffecting": true,
-        "capabilities": [
-          "execute"
-        ]
+        "capabilities": ["execute"]
       },
-      "surfaces": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
-      "executors": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
+      "surfaces": ["gateway-mcp", "gateway-inprocess"],
+      "executors": ["gateway-mcp", "gateway-inprocess"],
       "policy": {
         "evaluator": "resolveToolPolicy",
         "tier": 2,
-        "capabilities": [
-          "execute"
-        ]
+        "capabilities": ["execute"]
       },
       "gatewayHidden": false,
       "deprecated": false,
@@ -2508,21 +1857,11 @@
         "properties": {
           "manager": {
             "type": "string",
-            "enum": [
-              "npm",
-              "cargo",
-              "apt",
-              "pip"
-            ]
+            "enum": ["npm", "cargo", "apt", "pip"]
           },
           "action": {
             "type": "string",
-            "enum": [
-              "install",
-              "remove",
-              "list",
-              "search"
-            ]
+            "enum": ["install", "remove", "list", "search"]
           },
           "packages": {
             "type": "array",
@@ -2534,10 +1873,7 @@
             "type": "boolean"
           }
         },
-        "required": [
-          "manager",
-          "action"
-        ],
+        "required": ["manager", "action"],
         "additionalProperties": false
       },
       "outputSchema": {
@@ -2551,30 +1887,18 @@
       "schemaVersion": 1,
       "description": "Cross-surface presence snapshot (TUI / Telegram / HTTP)",
       "tier": 0,
-      "capabilities": [
-        "read"
-      ],
+      "capabilities": ["read"],
       "effect": {
         "class": "read",
         "sideEffecting": false,
-        "capabilities": [
-          "read"
-        ]
+        "capabilities": ["read"]
       },
-      "surfaces": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
-      "executors": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
+      "surfaces": ["gateway-mcp", "gateway-inprocess"],
+      "executors": ["gateway-mcp", "gateway-inprocess"],
       "policy": {
         "evaluator": "resolveToolPolicy",
         "tier": 0,
-        "capabilities": [
-          "read"
-        ]
+        "capabilities": ["read"]
       },
       "gatewayHidden": false,
       "deprecated": false,
@@ -2596,33 +1920,18 @@
       "schemaVersion": 1,
       "description": "Run a bounded remote generation probe against the configured provider destination with fixed DTO and persisted quota",
       "tier": 2,
-      "capabilities": [
-        "network",
-        "read"
-      ],
+      "capabilities": ["network", "read"],
       "effect": {
         "class": "network",
         "sideEffecting": true,
-        "capabilities": [
-          "network",
-          "read"
-        ]
+        "capabilities": ["network", "read"]
       },
-      "surfaces": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
-      "executors": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
+      "surfaces": ["gateway-mcp", "gateway-inprocess"],
+      "executors": ["gateway-mcp", "gateway-inprocess"],
       "policy": {
         "evaluator": "resolveToolPolicy",
         "tier": 2,
-        "capabilities": [
-          "network",
-          "read"
-        ]
+        "capabilities": ["network", "read"]
       },
       "gatewayHidden": false,
       "deprecated": false,
@@ -2633,17 +1942,10 @@
         "properties": {
           "provider": {
             "type": "string",
-            "enum": [
-              "minimax",
-              "anthropic",
-              "deepseek",
-              "glm"
-            ]
+            "enum": ["minimax", "anthropic", "deepseek", "glm"]
           }
         },
-        "required": [
-          "provider"
-        ],
+        "required": ["provider"],
         "additionalProperties": false
       },
       "outputSchema": {
@@ -2657,30 +1959,18 @@
       "schemaVersion": 1,
       "description": "Inspect configured providers, default models, and discovered model lists",
       "tier": 0,
-      "capabilities": [
-        "read"
-      ],
+      "capabilities": ["read"],
       "effect": {
         "class": "read",
         "sideEffecting": false,
-        "capabilities": [
-          "read"
-        ]
+        "capabilities": ["read"]
       },
-      "surfaces": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
-      "executors": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
+      "surfaces": ["gateway-mcp", "gateway-inprocess"],
+      "executors": ["gateway-mcp", "gateway-inprocess"],
       "policy": {
         "evaluator": "resolveToolPolicy",
         "tier": 0,
-        "capabilities": [
-          "read"
-        ]
+        "capabilities": ["read"]
       },
       "gatewayHidden": false,
       "deprecated": false,
@@ -2702,32 +1992,18 @@
       "schemaVersion": 1,
       "description": "Semantic search across chains",
       "tier": 0,
-      "capabilities": [
-        "read"
-      ],
+      "capabilities": ["read"],
       "effect": {
         "class": "read",
         "sideEffecting": false,
-        "capabilities": [
-          "read"
-        ]
+        "capabilities": ["read"]
       },
-      "surfaces": [
-        "native",
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
-      "executors": [
-        "native-rust",
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
+      "surfaces": ["native", "gateway-mcp", "gateway-inprocess"],
+      "executors": ["native-rust", "gateway-mcp", "gateway-inprocess"],
       "policy": {
         "evaluator": "resolveToolPolicy",
         "tier": 0,
-        "capabilities": [
-          "read"
-        ]
+        "capabilities": ["read"]
       },
       "gatewayHidden": false,
       "deprecated": false,
@@ -2746,9 +2022,7 @@
             "maximum": 50
           }
         },
-        "required": [
-          "query"
-        ],
+        "required": ["query"],
         "additionalProperties": false
       },
       "outputSchema": {
@@ -2762,30 +2036,18 @@
       "schemaVersion": 1,
       "description": "Repair Memphis runtime state — chain integrity, SQLite, migrations, derived indexes",
       "tier": 0,
-      "capabilities": [
-        "write"
-      ],
+      "capabilities": ["write"],
       "effect": {
         "class": "mutation",
         "sideEffecting": true,
-        "capabilities": [
-          "write"
-        ]
+        "capabilities": ["write"]
       },
-      "surfaces": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
-      "executors": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
+      "surfaces": ["gateway-mcp", "gateway-inprocess"],
+      "executors": ["gateway-mcp", "gateway-inprocess"],
       "policy": {
         "evaluator": "resolveToolPolicy",
         "tier": 0,
-        "capabilities": [
-          "write"
-        ]
+        "capabilities": ["write"]
       },
       "gatewayHidden": false,
       "deprecated": false,
@@ -2811,30 +2073,18 @@
       "schemaVersion": 1,
       "description": "Request a self-restart (tier-3 session required)",
       "tier": 2,
-      "capabilities": [
-        "write"
-      ],
+      "capabilities": ["write"],
       "effect": {
         "class": "mutation",
         "sideEffecting": true,
-        "capabilities": [
-          "write"
-        ]
+        "capabilities": ["write"]
       },
-      "surfaces": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
-      "executors": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
+      "surfaces": ["gateway-mcp", "gateway-inprocess"],
+      "executors": ["gateway-mcp", "gateway-inprocess"],
       "policy": {
         "evaluator": "resolveToolPolicy",
         "tier": 2,
-        "capabilities": [
-          "write"
-        ]
+        "capabilities": ["write"]
       },
       "gatewayHidden": false,
       "deprecated": false,
@@ -2866,32 +2116,18 @@
       "schemaVersion": 1,
       "description": "Exact phrase search across indexed memory",
       "tier": 0,
-      "capabilities": [
-        "read"
-      ],
+      "capabilities": ["read"],
       "effect": {
         "class": "read",
         "sideEffecting": false,
-        "capabilities": [
-          "read"
-        ]
+        "capabilities": ["read"]
       },
-      "surfaces": [
-        "native",
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
-      "executors": [
-        "native-rust",
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
+      "surfaces": ["native", "gateway-mcp", "gateway-inprocess"],
+      "executors": ["native-rust", "gateway-mcp", "gateway-inprocess"],
       "policy": {
         "evaluator": "resolveToolPolicy",
         "tier": 0,
-        "capabilities": [
-          "read"
-        ]
+        "capabilities": ["read"]
       },
       "gatewayHidden": false,
       "deprecated": false,
@@ -2914,9 +2150,7 @@
             "minLength": 1
           }
         },
-        "required": [
-          "query"
-        ],
+        "required": ["query"],
         "additionalProperties": false
       },
       "outputSchema": {
@@ -2930,33 +2164,18 @@
       "schemaVersion": 1,
       "description": "C-step: confirm the merged PR is on origin/main and the build is fresh",
       "tier": 0,
-      "capabilities": [
-        "execute",
-        "read"
-      ],
+      "capabilities": ["execute", "read"],
       "effect": {
         "class": "process",
         "sideEffecting": true,
-        "capabilities": [
-          "execute",
-          "read"
-        ]
+        "capabilities": ["execute", "read"]
       },
-      "surfaces": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
-      "executors": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
+      "surfaces": ["gateway-mcp", "gateway-inprocess"],
+      "executors": ["gateway-mcp", "gateway-inprocess"],
       "policy": {
         "evaluator": "resolveToolPolicy",
         "tier": 0,
-        "capabilities": [
-          "execute",
-          "read"
-        ]
+        "capabilities": ["execute", "read"]
       },
       "gatewayHidden": false,
       "deprecated": false,
@@ -2976,9 +2195,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "plan_id"
-        ],
+        "required": ["plan_id"],
         "additionalProperties": false
       },
       "outputSchema": {
@@ -2992,30 +2209,18 @@
       "schemaVersion": 1,
       "description": "Runtime self-introspection — returns active surface policy, effective tier (with tier-3 session info), cognitive mode, full tool inventory with availability, feature flags, and cross-surface tier-3 sessions. Use this BEFORE answering \"what can you do\" — never hallucinate capabilities from training data.",
       "tier": 0,
-      "capabilities": [
-        "read"
-      ],
+      "capabilities": ["read"],
       "effect": {
         "class": "read",
         "sideEffecting": false,
-        "capabilities": [
-          "read"
-        ]
+        "capabilities": ["read"]
       },
-      "surfaces": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
-      "executors": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
+      "surfaces": ["gateway-mcp", "gateway-inprocess"],
+      "executors": ["gateway-mcp", "gateway-inprocess"],
       "policy": {
         "evaluator": "resolveToolPolicy",
         "tier": 0,
-        "capabilities": [
-          "read"
-        ]
+        "capabilities": ["read"]
       },
       "gatewayHidden": false,
       "deprecated": false,
@@ -3044,30 +2249,18 @@
       "schemaVersion": 1,
       "description": "Read Memphis self-governance capability state — supervised-operational autonomy readiness, recovery blockers, and required operator actions.",
       "tier": 0,
-      "capabilities": [
-        "read"
-      ],
+      "capabilities": ["read"],
       "effect": {
         "class": "read",
         "sideEffecting": false,
-        "capabilities": [
-          "read"
-        ]
+        "capabilities": ["read"]
       },
-      "surfaces": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
-      "executors": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
+      "surfaces": ["gateway-mcp", "gateway-inprocess"],
+      "executors": ["gateway-mcp", "gateway-inprocess"],
       "policy": {
         "evaluator": "resolveToolPolicy",
         "tier": 0,
-        "capabilities": [
-          "read"
-        ]
+        "capabilities": ["read"]
       },
       "gatewayHidden": false,
       "deprecated": false,
@@ -3089,35 +2282,18 @@
       "schemaVersion": 1,
       "description": "Submit a code-change request for local operator review",
       "tier": 2,
-      "capabilities": [
-        "execute",
-        "write"
-      ],
+      "capabilities": ["execute", "write"],
       "effect": {
         "class": "process",
         "sideEffecting": true,
-        "capabilities": [
-          "execute",
-          "write"
-        ]
+        "capabilities": ["execute", "write"]
       },
-      "surfaces": [
-        "native",
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
-      "executors": [
-        "native-rust",
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
+      "surfaces": ["native", "gateway-mcp", "gateway-inprocess"],
+      "executors": ["native-rust", "gateway-mcp", "gateway-inprocess"],
       "policy": {
         "evaluator": "resolveToolPolicy",
         "tier": 2,
-        "capabilities": [
-          "execute",
-          "write"
-        ]
+        "capabilities": ["execute", "write"]
       },
       "gatewayHidden": false,
       "deprecated": false,
@@ -3155,11 +2331,7 @@
             "maximum": 9007199254740991
           }
         },
-        "required": [
-          "intent",
-          "files",
-          "changes"
-        ],
+        "required": ["intent", "files", "changes"],
         "additionalProperties": false
       },
       "outputSchema": {
@@ -3173,30 +2345,18 @@
       "schemaVersion": 1,
       "description": "Mark a plan step as done/failed/in_progress/skipped",
       "tier": 0,
-      "capabilities": [
-        "write"
-      ],
+      "capabilities": ["write"],
       "effect": {
         "class": "mutation",
         "sideEffecting": true,
-        "capabilities": [
-          "write"
-        ]
+        "capabilities": ["write"]
       },
-      "surfaces": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
-      "executors": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
+      "surfaces": ["gateway-mcp", "gateway-inprocess"],
+      "executors": ["gateway-mcp", "gateway-inprocess"],
       "policy": {
         "evaluator": "resolveToolPolicy",
         "tier": 0,
-        "capabilities": [
-          "write"
-        ]
+        "capabilities": ["write"]
       },
       "gatewayHidden": false,
       "deprecated": false,
@@ -3216,13 +2376,7 @@
           },
           "status": {
             "type": "string",
-            "enum": [
-              "pending",
-              "in_progress",
-              "done",
-              "failed",
-              "skipped"
-            ]
+            "enum": ["pending", "in_progress", "done", "failed", "skipped"]
           },
           "artifact": {
             "type": "string"
@@ -3231,11 +2385,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "plan_id",
-          "step_idx",
-          "status"
-        ],
+        "required": ["plan_id", "step_idx", "status"],
         "additionalProperties": false
       },
       "outputSchema": {
@@ -3249,30 +2399,18 @@
       "schemaVersion": 1,
       "description": "Cancel a self-coding plan with a reason recorded for audit",
       "tier": 0,
-      "capabilities": [
-        "write"
-      ],
+      "capabilities": ["write"],
       "effect": {
         "class": "mutation",
         "sideEffecting": true,
-        "capabilities": [
-          "write"
-        ]
+        "capabilities": ["write"]
       },
-      "surfaces": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
-      "executors": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
+      "surfaces": ["gateway-mcp", "gateway-inprocess"],
+      "executors": ["gateway-mcp", "gateway-inprocess"],
       "policy": {
         "evaluator": "resolveToolPolicy",
         "tier": 0,
-        "capabilities": [
-          "write"
-        ]
+        "capabilities": ["write"]
       },
       "gatewayHidden": false,
       "deprecated": false,
@@ -3290,10 +2428,7 @@
             "minLength": 1
           }
         },
-        "required": [
-          "plan_id",
-          "reason"
-        ],
+        "required": ["plan_id", "reason"],
         "additionalProperties": false
       },
       "outputSchema": {
@@ -3307,30 +2442,18 @@
       "schemaVersion": 1,
       "description": "Create a multi-step self-coding plan (durable across turns)",
       "tier": 0,
-      "capabilities": [
-        "write"
-      ],
+      "capabilities": ["write"],
       "effect": {
         "class": "mutation",
         "sideEffecting": true,
-        "capabilities": [
-          "write"
-        ]
+        "capabilities": ["write"]
       },
-      "surfaces": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
-      "executors": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
+      "surfaces": ["gateway-mcp", "gateway-inprocess"],
+      "executors": ["gateway-mcp", "gateway-inprocess"],
       "policy": {
         "evaluator": "resolveToolPolicy",
         "tier": 0,
-        "capabilities": [
-          "write"
-        ]
+        "capabilities": ["write"]
       },
       "gatewayHidden": false,
       "deprecated": false,
@@ -3354,17 +2477,12 @@
                   "minLength": 1
                 }
               },
-              "required": [
-                "description"
-              ],
+              "required": ["description"],
               "additionalProperties": false
             }
           }
         },
-        "required": [
-          "goal",
-          "steps"
-        ],
+        "required": ["goal", "steps"],
         "additionalProperties": false
       },
       "outputSchema": {
@@ -3378,30 +2496,18 @@
       "schemaVersion": 1,
       "description": "Read a self-coding plan by id (returns next pending step too)",
       "tier": 0,
-      "capabilities": [
-        "read"
-      ],
+      "capabilities": ["read"],
       "effect": {
         "class": "read",
         "sideEffecting": false,
-        "capabilities": [
-          "read"
-        ]
+        "capabilities": ["read"]
       },
-      "surfaces": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
-      "executors": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
+      "surfaces": ["gateway-mcp", "gateway-inprocess"],
+      "executors": ["gateway-mcp", "gateway-inprocess"],
       "policy": {
         "evaluator": "resolveToolPolicy",
         "tier": 0,
-        "capabilities": [
-          "read"
-        ]
+        "capabilities": ["read"]
       },
       "gatewayHidden": false,
       "deprecated": false,
@@ -3415,9 +2521,7 @@
             "minLength": 1
           }
         },
-        "required": [
-          "plan_id"
-        ],
+        "required": ["plan_id"],
         "additionalProperties": false
       },
       "outputSchema": {
@@ -3431,33 +2535,18 @@
       "schemaVersion": 1,
       "description": "Push the plan branch and open a PR via gh (operator must merge)",
       "tier": 2,
-      "capabilities": [
-        "execute",
-        "network"
-      ],
+      "capabilities": ["execute", "network"],
       "effect": {
         "class": "process",
         "sideEffecting": true,
-        "capabilities": [
-          "execute",
-          "network"
-        ]
+        "capabilities": ["execute", "network"]
       },
-      "surfaces": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
-      "executors": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
+      "surfaces": ["gateway-mcp", "gateway-inprocess"],
+      "executors": ["gateway-mcp", "gateway-inprocess"],
       "policy": {
         "evaluator": "resolveToolPolicy",
         "tier": 2,
-        "capabilities": [
-          "execute",
-          "network"
-        ]
+        "capabilities": ["execute", "network"]
       },
       "gatewayHidden": false,
       "deprecated": false,
@@ -3483,9 +2572,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "plan_id"
-        ],
+        "required": ["plan_id"],
         "additionalProperties": false
       },
       "outputSchema": {
@@ -3499,30 +2586,18 @@
       "schemaVersion": 1,
       "description": "Pre-PR review of a self-coding plan: gap/scope-creep/TODO check",
       "tier": 0,
-      "capabilities": [
-        "read"
-      ],
+      "capabilities": ["read"],
       "effect": {
         "class": "read",
         "sideEffecting": false,
-        "capabilities": [
-          "read"
-        ]
+        "capabilities": ["read"]
       },
-      "surfaces": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
-      "executors": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
+      "surfaces": ["gateway-mcp", "gateway-inprocess"],
+      "executors": ["gateway-mcp", "gateway-inprocess"],
       "policy": {
         "evaluator": "resolveToolPolicy",
         "tier": 0,
-        "capabilities": [
-          "read"
-        ]
+        "capabilities": ["read"]
       },
       "gatewayHidden": false,
       "deprecated": false,
@@ -3536,9 +2611,7 @@
             "minLength": 1
           }
         },
-        "required": [
-          "plan_id"
-        ],
+        "required": ["plan_id"],
         "additionalProperties": false
       },
       "outputSchema": {
@@ -3552,30 +2625,18 @@
       "schemaVersion": 1,
       "description": "Scaffold a draft skill manifest with placeholder workflow + hints under ~/.memphis/skills/drafts/<id>/. Returns paths to edit. After editing, run memphis_skill_validate then memphis_skill_install.",
       "tier": 2,
-      "capabilities": [
-        "write"
-      ],
+      "capabilities": ["write"],
       "effect": {
         "class": "mutation",
         "sideEffecting": true,
-        "capabilities": [
-          "write"
-        ]
+        "capabilities": ["write"]
       },
-      "surfaces": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
-      "executors": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
+      "surfaces": ["gateway-mcp", "gateway-inprocess"],
+      "executors": ["gateway-mcp", "gateway-inprocess"],
       "policy": {
         "evaluator": "resolveToolPolicy",
         "tier": 2,
-        "capabilities": [
-          "write"
-        ]
+        "capabilities": ["write"]
       },
       "gatewayHidden": false,
       "deprecated": false,
@@ -3607,9 +2668,7 @@
             "type": "boolean"
           }
         },
-        "required": [
-          "id"
-        ],
+        "required": ["id"],
         "additionalProperties": false
       },
       "outputSchema": {
@@ -3623,30 +2682,18 @@
       "schemaVersion": 1,
       "description": "Validate + promote a draft skill into the catalog + installed dirs and record it in the skills registry. After install, the skill is visible to cognitive frames + cron triggers + memphis_skill_list filter=installed.",
       "tier": 2,
-      "capabilities": [
-        "write"
-      ],
+      "capabilities": ["write"],
       "effect": {
         "class": "mutation",
         "sideEffecting": true,
-        "capabilities": [
-          "write"
-        ]
+        "capabilities": ["write"]
       },
-      "surfaces": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
-      "executors": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
+      "surfaces": ["gateway-mcp", "gateway-inprocess"],
+      "executors": ["gateway-mcp", "gateway-inprocess"],
       "policy": {
         "evaluator": "resolveToolPolicy",
         "tier": 2,
-        "capabilities": [
-          "write"
-        ]
+        "capabilities": ["write"]
       },
       "gatewayHidden": false,
       "deprecated": false,
@@ -3678,30 +2725,18 @@
       "schemaVersion": 1,
       "description": "List Memphis skills (built-in + local catalog + installed). Filter by installed/draft/all (default all).",
       "tier": 1,
-      "capabilities": [
-        "read"
-      ],
+      "capabilities": ["read"],
       "effect": {
         "class": "read",
         "sideEffecting": false,
-        "capabilities": [
-          "read"
-        ]
+        "capabilities": ["read"]
       },
-      "surfaces": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
-      "executors": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
+      "surfaces": ["gateway-mcp", "gateway-inprocess"],
+      "executors": ["gateway-mcp", "gateway-inprocess"],
       "policy": {
         "evaluator": "resolveToolPolicy",
         "tier": 1,
-        "capabilities": [
-          "read"
-        ]
+        "capabilities": ["read"]
       },
       "gatewayHidden": false,
       "deprecated": false,
@@ -3712,11 +2747,7 @@
         "properties": {
           "filter": {
             "type": "string",
-            "enum": [
-              "all",
-              "installed",
-              "draft"
-            ]
+            "enum": ["all", "installed", "draft"]
           }
         },
         "additionalProperties": false
@@ -3732,30 +2763,18 @@
       "schemaVersion": 1,
       "description": "Show full skill manifest (workflow steps, prompt hints, examples, notes, declared tools) for one skill by id or file path.",
       "tier": 1,
-      "capabilities": [
-        "read"
-      ],
+      "capabilities": ["read"],
       "effect": {
         "class": "read",
         "sideEffecting": false,
-        "capabilities": [
-          "read"
-        ]
+        "capabilities": ["read"]
       },
-      "surfaces": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
-      "executors": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
+      "surfaces": ["gateway-mcp", "gateway-inprocess"],
+      "executors": ["gateway-mcp", "gateway-inprocess"],
       "policy": {
         "evaluator": "resolveToolPolicy",
         "tier": 1,
-        "capabilities": [
-          "read"
-        ]
+        "capabilities": ["read"]
       },
       "gatewayHidden": false,
       "deprecated": false,
@@ -3784,30 +2803,18 @@
       "schemaVersion": 1,
       "description": "Validate a skill manifest BEFORE install: schema shape + every declared tool must exist in TOOL_REGISTRY. Returns {ok, suggestedFix?} so you can iterate without leaving stale entries in the catalog.",
       "tier": 1,
-      "capabilities": [
-        "read"
-      ],
+      "capabilities": ["read"],
       "effect": {
         "class": "read",
         "sideEffecting": false,
-        "capabilities": [
-          "read"
-        ]
+        "capabilities": ["read"]
       },
-      "surfaces": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
-      "executors": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
+      "surfaces": ["gateway-mcp", "gateway-inprocess"],
+      "executors": ["gateway-mcp", "gateway-inprocess"],
       "policy": {
         "evaluator": "resolveToolPolicy",
         "tier": 1,
-        "capabilities": [
-          "read"
-        ]
+        "capabilities": ["read"]
       },
       "gatewayHidden": false,
       "deprecated": false,
@@ -3836,30 +2843,18 @@
       "schemaVersion": 1,
       "description": "Runtime SLO snapshot — reads telemetry spans over a time window (default 7 days) and reports each SLO as pass/fail/unavailable with computed value, threshold, and sample count. Use to answer \"is the runtime healthy\" or to gate alerts.",
       "tier": 0,
-      "capabilities": [
-        "read"
-      ],
+      "capabilities": ["read"],
       "effect": {
         "class": "read",
         "sideEffecting": false,
-        "capabilities": [
-          "read"
-        ]
+        "capabilities": ["read"]
       },
-      "surfaces": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
-      "executors": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
+      "surfaces": ["gateway-mcp", "gateway-inprocess"],
+      "executors": ["gateway-mcp", "gateway-inprocess"],
       "policy": {
         "evaluator": "resolveToolPolicy",
         "tier": 0,
-        "capabilities": [
-          "read"
-        ]
+        "capabilities": ["read"]
       },
       "gatewayHidden": false,
       "deprecated": false,
@@ -3887,32 +2882,18 @@
       "schemaVersion": 1,
       "description": "Read soul memory",
       "tier": 0,
-      "capabilities": [
-        "read"
-      ],
+      "capabilities": ["read"],
       "effect": {
         "class": "read",
         "sideEffecting": false,
-        "capabilities": [
-          "read"
-        ]
+        "capabilities": ["read"]
       },
-      "surfaces": [
-        "native",
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
-      "executors": [
-        "native-rust",
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
+      "surfaces": ["native", "gateway-mcp", "gateway-inprocess"],
+      "executors": ["native-rust", "gateway-mcp", "gateway-inprocess"],
       "policy": {
         "evaluator": "resolveToolPolicy",
         "tier": 0,
-        "capabilities": [
-          "read"
-        ]
+        "capabilities": ["read"]
       },
       "gatewayHidden": false,
       "deprecated": false,
@@ -3923,12 +2904,7 @@
         "properties": {
           "section": {
             "type": "string",
-            "enum": [
-              "user",
-              "self",
-              "context",
-              "all"
-            ]
+            "enum": ["user", "self", "context", "all"]
           }
         },
         "additionalProperties": false
@@ -3944,32 +2920,18 @@
       "schemaVersion": 1,
       "description": "Update soul memory",
       "tier": 0,
-      "capabilities": [
-        "write"
-      ],
+      "capabilities": ["write"],
       "effect": {
         "class": "mutation",
         "sideEffecting": true,
-        "capabilities": [
-          "write"
-        ]
+        "capabilities": ["write"]
       },
-      "surfaces": [
-        "native",
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
-      "executors": [
-        "native-rust",
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
+      "surfaces": ["native", "gateway-mcp", "gateway-inprocess"],
+      "executors": ["native-rust", "gateway-mcp", "gateway-inprocess"],
       "policy": {
         "evaluator": "resolveToolPolicy",
         "tier": 0,
-        "capabilities": [
-          "write"
-        ]
+        "capabilities": ["write"]
       },
       "gatewayHidden": false,
       "deprecated": false,
@@ -4006,9 +2968,7 @@
             "additionalProperties": false
           }
         },
-        "required": [
-          "updates"
-        ],
+        "required": ["updates"],
         "additionalProperties": false
       },
       "outputSchema": {
@@ -4022,30 +2982,18 @@
       "schemaVersion": 1,
       "description": "Inspect host and Memphis runtime system details",
       "tier": 0,
-      "capabilities": [
-        "read"
-      ],
+      "capabilities": ["read"],
       "effect": {
         "class": "read",
         "sideEffecting": false,
-        "capabilities": [
-          "read"
-        ]
+        "capabilities": ["read"]
       },
-      "surfaces": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
-      "executors": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
+      "surfaces": ["gateway-mcp", "gateway-inprocess"],
+      "executors": ["gateway-mcp", "gateway-inprocess"],
       "policy": {
         "evaluator": "resolveToolPolicy",
         "tier": 0,
-        "capabilities": [
-          "read"
-        ]
+        "capabilities": ["read"]
       },
       "gatewayHidden": false,
       "deprecated": false,
@@ -4067,30 +3015,18 @@
       "schemaVersion": 1,
       "description": "Read Memphis tensor/vector runtime truth — memory embedding dim/provider/persistence, Kartograf tensor mode, and public raw-vector exposure policy.",
       "tier": 0,
-      "capabilities": [
-        "read"
-      ],
+      "capabilities": ["read"],
       "effect": {
         "class": "read",
         "sideEffecting": false,
-        "capabilities": [
-          "read"
-        ]
+        "capabilities": ["read"]
       },
-      "surfaces": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
-      "executors": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
+      "surfaces": ["gateway-mcp", "gateway-inprocess"],
+      "executors": ["gateway-mcp", "gateway-inprocess"],
       "policy": {
         "evaluator": "resolveToolPolicy",
         "tier": 0,
-        "capabilities": [
-          "read"
-        ]
+        "capabilities": ["read"]
       },
       "gatewayHidden": false,
       "deprecated": false,
@@ -4112,32 +3048,18 @@
       "schemaVersion": 1,
       "description": "Run project tests (typecheck, lint, vitest, cargo test)",
       "tier": 2,
-      "capabilities": [
-        "execute"
-      ],
+      "capabilities": ["execute"],
       "effect": {
         "class": "process",
         "sideEffecting": true,
-        "capabilities": [
-          "execute"
-        ]
+        "capabilities": ["execute"]
       },
-      "surfaces": [
-        "native",
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
-      "executors": [
-        "native-rust",
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
+      "surfaces": ["native", "gateway-mcp", "gateway-inprocess"],
+      "executors": ["native-rust", "gateway-mcp", "gateway-inprocess"],
       "policy": {
         "evaluator": "resolveToolPolicy",
         "tier": 2,
-        "capabilities": [
-          "execute"
-        ]
+        "capabilities": ["execute"]
       },
       "gatewayHidden": false,
       "deprecated": false,
@@ -4148,13 +3070,7 @@
         "properties": {
           "suite": {
             "type": "string",
-            "enum": [
-              "all",
-              "ts",
-              "rust",
-              "lint",
-              "typecheck"
-            ]
+            "enum": ["all", "ts", "rust", "lint", "typecheck"]
           },
           "filter": {
             "type": "string"
@@ -4173,28 +3089,18 @@
       "schemaVersion": 1,
       "description": "List encrypted vault entry metadata; never export credentials. Native operator surface only.",
       "tier": 0,
-      "capabilities": [
-        "read"
-      ],
+      "capabilities": ["read"],
       "effect": {
         "class": "read",
         "sideEffecting": false,
-        "capabilities": [
-          "read"
-        ]
+        "capabilities": ["read"]
       },
-      "surfaces": [
-        "native"
-      ],
-      "executors": [
-        "native-rust"
-      ],
+      "surfaces": ["native"],
+      "executors": ["native-rust"],
       "policy": {
         "evaluator": "resolveToolPolicy",
         "tier": 0,
-        "capabilities": [
-          "read"
-        ]
+        "capabilities": ["read"]
       },
       "gatewayHidden": true,
       "deprecated": false,
@@ -4216,33 +3122,18 @@
       "schemaVersion": 1,
       "description": "Sign a Solana transaction message with an Ed25519 seed held in the vault. The private key is decrypted inside a callback and never returned — only the base58 public key, the 64-byte signature, and a SHA-256 of the signed message.",
       "tier": 2,
-      "capabilities": [
-        "execute",
-        "write"
-      ],
+      "capabilities": ["execute", "write"],
       "effect": {
         "class": "process",
         "sideEffecting": true,
-        "capabilities": [
-          "execute",
-          "write"
-        ]
+        "capabilities": ["execute", "write"]
       },
-      "surfaces": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
-      "executors": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
+      "surfaces": ["gateway-mcp", "gateway-inprocess"],
+      "executors": ["gateway-mcp", "gateway-inprocess"],
       "policy": {
         "evaluator": "resolveToolPolicy",
         "tier": 2,
-        "capabilities": [
-          "execute",
-          "write"
-        ]
+        "capabilities": ["execute", "write"]
       },
       "gatewayHidden": false,
       "deprecated": false,
@@ -4266,10 +3157,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "keyName",
-          "message"
-        ],
+        "required": ["keyName", "message"],
         "additionalProperties": false
       },
       "outputSchema": {
@@ -4283,35 +3171,18 @@
       "schemaVersion": 1,
       "description": "Fetch public URL",
       "tier": 2,
-      "capabilities": [
-        "network",
-        "read"
-      ],
+      "capabilities": ["network", "read"],
       "effect": {
         "class": "network",
         "sideEffecting": true,
-        "capabilities": [
-          "network",
-          "read"
-        ]
+        "capabilities": ["network", "read"]
       },
-      "surfaces": [
-        "native",
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
-      "executors": [
-        "native-rust",
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
+      "surfaces": ["native", "gateway-mcp", "gateway-inprocess"],
+      "executors": ["native-rust", "gateway-mcp", "gateway-inprocess"],
       "policy": {
         "evaluator": "resolveToolPolicy",
         "tier": 2,
-        "capabilities": [
-          "network",
-          "read"
-        ]
+        "capabilities": ["network", "read"]
       },
       "gatewayHidden": false,
       "deprecated": false,
@@ -4330,9 +3201,7 @@
             "maximum": 32000
           }
         },
-        "required": [
-          "url"
-        ],
+        "required": ["url"],
         "additionalProperties": false
       },
       "outputSchema": {
@@ -4346,33 +3215,18 @@
       "schemaVersion": 1,
       "description": "Search the web via DuckDuckGo (no API key needed)",
       "tier": 2,
-      "capabilities": [
-        "network",
-        "read"
-      ],
+      "capabilities": ["network", "read"],
       "effect": {
         "class": "network",
         "sideEffecting": true,
-        "capabilities": [
-          "network",
-          "read"
-        ]
+        "capabilities": ["network", "read"]
       },
-      "surfaces": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
-      "executors": [
-        "gateway-mcp",
-        "gateway-inprocess"
-      ],
+      "surfaces": ["gateway-mcp", "gateway-inprocess"],
+      "executors": ["gateway-mcp", "gateway-inprocess"],
       "policy": {
         "evaluator": "resolveToolPolicy",
         "tier": 2,
-        "capabilities": [
-          "network",
-          "read"
-        ]
+        "capabilities": ["network", "read"]
       },
       "gatewayHidden": false,
       "deprecated": false,
@@ -4391,9 +3245,7 @@
             "maximum": 10
           }
         },
-        "required": [
-          "query"
-        ],
+        "required": ["query"],
         "additionalProperties": false
       },
       "outputSchema": {

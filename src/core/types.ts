@@ -154,11 +154,29 @@ export type GenerateResult = {
  */
 export type ProviderCredentialState = 'missing' | 'present' | 'placeholder';
 
+/** Stable public failure reasons; no provider payload or exception text. */
+export type ProviderHealthErrorCode =
+  | 'PROVIDER_NOT_CONFIGURED'
+  | 'PROVIDER_UNAVAILABLE'
+  | 'PROVIDER_TIMEOUT'
+  | 'PROVIDER_CHECK_ABORTED'
+  | 'PROVIDER_NETWORK_UNAVAILABLE'
+  | 'PROVIDER_AUTH_REJECTED'
+  | 'PROVIDER_RATE_LIMIT'
+  | 'PROVIDER_HTTP_FAILURE'
+  | 'PROVIDER_HEALTH_FAILED'
+  | 'PROVIDER_CREDENTIAL_MISSING'
+  | 'PROVIDER_CREDENTIAL_PLACEHOLDER'
+  | 'PROVIDER_CREDENTIAL_STATUS_UNAVAILABLE';
+
 export type ProviderHealth = {
   name: ProviderName;
   ok: boolean;
   latencyMs?: number;
   error?: string;
+  errorCode?: ProviderHealthErrorCode;
+  /** Numeric HTTP response status only when observed. */
+  httpStatus?: number;
   /**
    * Whether a usable credential is present. Absent on providers that
    * need no key (local-fallback, ollama) — `ok` remains the authority

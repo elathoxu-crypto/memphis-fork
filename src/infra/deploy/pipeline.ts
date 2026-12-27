@@ -1,10 +1,10 @@
 import { spawnSync } from 'node:child_process';
 
+import { deploymentMutationBlocker } from './deployment-safety.js';
 import type { RollbackResult, SnapshotMetadata } from '../../backup/rollback.js';
-import { RollbackManager } from '../../backup/rollback.js';
-import { getDataDir } from '../../config/paths.js';
 import { runDoctorChecksV2, type DoctorReport } from '../cli/utils/doctor-v2.js';
 import { loadConfig } from '../config/env.js';
+import { envSchema } from '../config/schema.js';
 import { buildHealthPayload, type HealthPayload } from '../http/health.js';
 import {
   getUserServiceStatus,
@@ -87,6 +87,8 @@ export interface DeployResult {
     healthUrls: string[];
     testSuite?: DeployTestSuite;
     deep: boolean;
+    rollbackIndex?: number;
+    executionBlockedReason?: string;
   };
 }
 
@@ -97,6 +99,8 @@ export interface DeployPipelineDeps {
   runCommand?: (command: string, cwd: string, rawEnv: NodeJS.ProcessEnv) => DeployStepResult;
   getServiceStatus?: (runtimeRoot: string, rawEnv: NodeJS.ProcessEnv) => UserServiceStatus;
   restartService?: (runtimeRoot: string, rawEnv: NodeJS.ProcessEnv) => UserServiceStatus;
+  /** Trusted adapter capability only; CLI and scheduler cannot select this. */
+  rollbackCapability?: 'transactional';
   createSnapshot?: (description: string) => Promise<string>;
   listSnapshots?: () => Promise<SnapshotMetadata[]>;
   rollbackSnapshot?: (snapshotId: string) => Promise<RollbackResult>;
@@ -189,12 +193,12 @@ async function defaultProbeUrl(url: string): Promise<DeployHttpCheck> {
 }
 
 function buildDefaultHealthUrl(rawEnv: NodeJS.ProcessEnv): string | null {
-  try {
-    const config = loadConfig(rawEnv);
-    return `http://${config.HOST}:${config.PORT}/health`;
-  } catch {
-    return null;
-  }
+  // Planning does not need to resolve (or load) any vault credentials.
+  const parsed = envSchema.pick({ HOST: true, PORT: true }).safeParse({
+    HOST: rawEnv.HOST,
+    PORT: rawEnv.PORT,
+  });
+  return parsed.success ? `http://${parsed.data.HOST}:${parsed.data.PORT}/health` : null;
 }
 
 function dedupeStrings(values: Array<string | null | undefined>): string[] {
@@ -284,7 +288,33 @@ function buildPlan(
     healthUrls: resolveHealthUrls(profile, input, rawEnv),
     testSuite: input.testSuite ?? DEFAULT_TEST_SUITE,
     deep: Boolean(input.deep),
+    ...(input.action === 'rollback'
+      ? { rollbackIndex: Math.max(1, input.rollbackIndex ?? 1) }
+      : {}),
   };
+}
+
+// A thrown or ambiguous adapter result must never authorize a restart.
+// Do not expose arbitrary exception bodies in the failure report.
+async function confirmRollback(
+  rollbackSnapshot: NonNullable<DeployPipelineDeps['rollbackSnapshot']>,
+  snapshotId: string,
+): Promise<RollbackResult> {
+  try {
+    const result = await rollbackSnapshot(snapshotId);
+    return result.success === true && result.snapshotId === snapshotId
+      ? result
+      : {
+          success: false,
+          error: 'Rollback was not confirmed; no rollback-triggered service restart was performed.',
+        };
+  } catch {
+    return {
+      success: false,
+      error:
+        'Rollback failed before confirmation; no rollback-triggered service restart was performed.',
+    };
+  }
 }
 
 async function runDeploy(input: DeployInput, deps: DeployPipelineDeps): Promise<DeployResult> {
@@ -296,26 +326,10 @@ async function runDeploy(input: DeployInput, deps: DeployPipelineDeps): Promise<
   const restartServiceFn = deps.restartService ?? restartUserService;
   const getServiceStatus = deps.getServiceStatus ?? getUserServiceStatus;
 
-  if (input.dryRun) {
-    return {
-      success: true,
-      action: 'run',
-      profile,
-      timestamp: nowIso(),
-      dryRun: true,
-      service:
-        profile === 'build-only'
-          ? null
-          : tryGetServiceStatus(getServiceStatus, runtimeRoot, rawEnv),
-      plan,
-    };
-  }
-
-  const rollbackManager = new RollbackManager(getDataDir(rawEnv));
-  const createSnapshot =
-    deps.createSnapshot ?? ((description: string) => rollbackManager.createSnapshot(description));
-  const rollbackSnapshot =
-    deps.rollbackSnapshot ?? ((snapshotId: string) => rollbackManager.rollback(snapshotId));
+  // The dispatcher preflight requires an acknowledged transactional adapter.
+  // Never fall back to the intentionally disabled legacy archive restore.
+  const createSnapshot = deps.createSnapshot!;
+  const rollbackSnapshot = deps.rollbackSnapshot!;
 
   const testCommand = TEST_SUITE_COMMANDS[input.testSuite ?? DEFAULT_TEST_SUITE];
   const buildCommand = plan.buildCommand ?? DEFAULT_BUILD_COMMAND;
@@ -323,7 +337,11 @@ async function runDeploy(input: DeployInput, deps: DeployPipelineDeps): Promise<
   let snapshotId: string | undefined;
 
   try {
-    snapshotId = await createSnapshot(`deploy:${profile}`);
+    const capturedSnapshot = await createSnapshot(`deploy:${profile}`);
+    if (typeof capturedSnapshot !== 'string' || !capturedSnapshot.trim()) {
+      throw deployFailure('Snapshot creation was not confirmed; deployment did not start.', {});
+    }
+    snapshotId = capturedSnapshot;
 
     const test = runCommand(testCommand, runtimeRoot, rawEnv);
     if (!test.ok) {
@@ -429,10 +447,10 @@ async function runDeploy(input: DeployInput, deps: DeployPipelineDeps): Promise<
 
     if (snapshotId) {
       rollback.attempted = true;
-      const rollbackResult = await rollbackSnapshot(snapshotId);
+      const rollbackResult = await confirmRollback(rollbackSnapshot, snapshotId);
       rollback.success = rollbackResult.success;
       rollback.error = rollbackResult.error;
-      if (profile === 'local-service') {
+      if (rollbackResult.success === true && profile === 'local-service') {
         try {
           const serviceStatus = tryGetServiceStatus(getServiceStatus, runtimeRoot, rawEnv);
           if (serviceStatus?.installed && serviceStatus.available) {
@@ -441,6 +459,7 @@ async function runDeploy(input: DeployInput, deps: DeployPipelineDeps): Promise<
           }
         } catch {
           rollback.serviceRestarted = false;
+          rollback.error = 'Rollback was confirmed, but the service restart failed.';
         }
       }
     }
@@ -493,10 +512,8 @@ async function runDeployRollback(
   const rawEnv = deps.rawEnv ?? process.env;
   const runtimeRoot = resolveDeployRuntimeRoot(deps);
   const profile = resolveProfile(input);
-  const rollbackManager = new RollbackManager(getDataDir(rawEnv));
-  const listSnapshots = deps.listSnapshots ?? (() => rollbackManager.listSnapshots());
-  const rollbackSnapshot =
-    deps.rollbackSnapshot ?? ((snapshotId: string) => rollbackManager.rollback(snapshotId));
+  const listSnapshots = deps.listSnapshots!;
+  const rollbackSnapshot = deps.rollbackSnapshot!;
   const getServiceStatus = deps.getServiceStatus ?? getUserServiceStatus;
   const restartServiceFn = deps.restartService ?? restartUserService;
   const rollbackIndex = Math.max(1, input.rollbackIndex ?? 1);
@@ -520,44 +537,31 @@ async function runDeployRollback(
     };
   }
 
-  if (input.dryRun) {
-    return {
-      success: true,
-      action: 'rollback',
-      profile,
-      timestamp: nowIso(),
-      dryRun: true,
-      snapshotId: snapshot.id,
-      service: tryGetServiceStatus(getServiceStatus, runtimeRoot, rawEnv),
-      plan: buildPlan(input, runtimeRoot, rawEnv),
-      rollback: {
-        attempted: false,
-        snapshotId: snapshot.id,
-        success: true,
-        serviceRestarted: false,
-      },
-    };
-  }
-
-  const rollbackResult = await rollbackSnapshot(snapshot.id);
+  const rollbackResult = await confirmRollback(rollbackSnapshot, snapshot.id);
   let service: UserServiceStatus | null = null;
   let serviceRestarted = false;
-  if (profile === 'local-service') {
+  let restartError: string | undefined;
+  if (rollbackResult.success === true && profile === 'local-service') {
     const current = tryGetServiceStatus(getServiceStatus, runtimeRoot, rawEnv);
     if (current?.installed && current.available) {
-      service = restartServiceFn(runtimeRoot, rawEnv);
-      serviceRestarted = true;
+      try {
+        service = restartServiceFn(runtimeRoot, rawEnv);
+        serviceRestarted = true;
+      } catch {
+        restartError = 'Rollback was confirmed, but the service restart failed.';
+      }
     } else {
       service = current;
     }
   }
 
-  const health = rollbackResult.success
-    ? await resolveHealthReport(input, deps, runtimeRoot, profile, rawEnv, false)
-    : undefined;
+  const health =
+    rollbackResult.success && !restartError
+      ? await resolveHealthReport(input, deps, runtimeRoot, profile, rawEnv, false)
+      : undefined;
 
   return {
-    success: rollbackResult.success,
+    success: rollbackResult.success && !restartError,
     action: 'rollback',
     profile,
     timestamp: nowIso(),
@@ -565,7 +569,7 @@ async function runDeployRollback(
     snapshotId: snapshot.id,
     health,
     service,
-    error: rollbackResult.error,
+    error: restartError ?? rollbackResult.error,
     plan: buildPlan(input, runtimeRoot, rawEnv),
     rollback: {
       attempted: true,
@@ -582,6 +586,32 @@ export async function runDeployPipeline(
   deps: DeployPipelineDeps = {},
 ): Promise<DeployResult> {
   const action = input.action ?? 'run';
+  const blocker =
+    deploymentMutationBlocker(action, deps) ??
+    (action === 'run' && resolveProfile(input) === 'custom' && !input.deployCommand?.trim()
+      ? 'custom deploy profile requires deployCommand'
+      : undefined);
+  if (input.dryRun || blocker) {
+    // A successful plan is not a successful execution. Do not query the
+    // service, open snapshots/vault, run commands or probe network on this path.
+    const plan = buildPlan(input, resolveDeployRuntimeRoot(deps), deps.rawEnv ?? process.env);
+    if (blocker) plan.executionBlockedReason = blocker;
+    return {
+      success: Boolean(input.dryRun),
+      action,
+      profile: plan.profile,
+      timestamp: nowIso(),
+      dryRun: Boolean(input.dryRun),
+      service: null,
+      ...(input.dryRun ? {} : { error: blocker }),
+      ...(action === 'health'
+        ? {}
+        : {
+            rollback: { attempted: false, success: false, serviceRestarted: false },
+          }),
+      plan,
+    };
+  }
   if (action === 'health') {
     return runDeployHealth(input, deps);
   }

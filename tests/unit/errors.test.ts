@@ -33,11 +33,17 @@ describe('errors mapping', () => {
     expect(mapped.suggestion).toContain('service is running');
   });
 
-  it('shows stack traces only in verbose mode', () => {
-    const error = new Error('boom');
-    const normal = formatCliError(error, { verbose: false });
-    const verbose = formatCliError(error, { verbose: true });
-    expect(normal).not.toContain('Error: boom');
-    expect(verbose).toContain('Error: boom');
+  it('never exposes a raw exception or stack, even in verbose mode', () => {
+    const error = new Error('SYNTHETIC_RAW_ERROR', { cause: new Error('SYNTHETIC_RAW_CAUSE') });
+    error.stack = 'SYNTHETIC_RAW_STACK';
+    for (const verbose of [false, true]) {
+      const output = formatCliError(error, { verbose });
+      expect(output).toContain('[INTERNAL_ERROR]');
+      expect(output).toContain('Suggestion:');
+      expect(output).not.toContain('SYNTHETIC_RAW');
+    }
+    expect(formatCliError(error, { verbose: true })).toContain(
+      'Raw exceptions and stacks are omitted',
+    );
   });
 });

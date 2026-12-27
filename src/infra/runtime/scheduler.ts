@@ -21,8 +21,8 @@
  */
 
 import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import {
-  chmodSync,
   closeSync,
   existsSync,
   mkdirSync,
@@ -44,10 +44,16 @@ import {
   LEGACY_SCHEDULER_TASK_IDS,
   LEGACY_SCHEDULER_TASK_NAMES,
 } from './scheduler-defaults.js';
-import { isSchedulerTaskStatus, type SchedulerTaskStatus } from './scheduler-status.js';
+import {
+  isSchedulerTaskStatus,
+  isValidSchedulerTaskTransition,
+  type SchedulerTaskStatus,
+} from './scheduler-status.js';
 import { getUserServiceStatus, resolveRuntimeRoot } from './user-service.js';
 import { HOME } from '../../config/env-registry.js';
 import { getConfigPath } from '../../config/paths.js';
+import { writePrivateAtomicFile } from '../config/private-atomic-file.js';
+import { deploymentMutationBlocker } from '../deploy/deployment-safety.js';
 import { runDeployPipeline, type DeployProfile } from '../deploy/pipeline.js';
 import { appendBlock } from '../storage/chain-adapter.js';
 import { SCHEDULER_EXECUTE_WORK_CAPABILITY } from '../work/work-capabilities.js';
@@ -120,6 +126,9 @@ function normalizeTask(value: unknown): ScheduledTask | null {
     return null;
   }
   const timezone = typeof raw.timezone === 'string' ? raw.timezone : hostTimezone();
+  if (raw.lastStatus !== null && !isSchedulerTaskStatus(raw.lastStatus)) {
+    throw new Error('invalid scheduler task lastStatus');
+  }
   validateTimezone(timezone);
   parseCron(raw.cron);
   return {
@@ -132,7 +141,7 @@ function normalizeTask(value: unknown): ScheduledTask | null {
     enabled: raw.enabled,
     lastRun: typeof raw.lastRun === 'string' ? raw.lastRun : null,
     nextRun: typeof raw.nextRun === 'string' ? raw.nextRun : null,
-    lastStatus: isSchedulerTaskStatus(raw.lastStatus) ? raw.lastStatus : null,
+    lastStatus: raw.lastStatus,
     startedAt: typeof raw.startedAt === 'string' ? raw.startedAt : null,
     finishedAt: typeof raw.finishedAt === 'string' ? raw.finishedAt : null,
     lastError: typeof raw.lastError === 'string' ? raw.lastError : null,
@@ -170,17 +179,11 @@ export function loadTasks(): ScheduledTask[] {
 }
 
 export function saveTasks(tasks: ScheduledTask[]): void {
-  mkdirSync(getSchedulerDir(), { recursive: true });
-  const tasksPath = getSchedulerTasksPath();
-  const tmpPath = `${tasksPath}.${process.pid}.${Date.now()}.tmp`;
-  const fd = openSync(tmpPath, 'wx', 0o600);
-  try {
-    writeSync(fd, `${JSON.stringify(tasks, null, 2)}\n`, undefined, 'utf8');
-  } finally {
-    closeSync(fd);
+  if (tasks.some((task) => task.lastStatus !== null && !isSchedulerTaskStatus(task.lastStatus))) {
+    throw new Error('invalid scheduler task lastStatus');
   }
-  renameSync(tmpPath, tasksPath);
-  chmodSync(tasksPath, 0o600);
+  mkdirSync(getSchedulerDir(), { recursive: true });
+  writePrivateAtomicFile(getSchedulerTasksPath(), `${JSON.stringify(tasks, null, 2)}\n`);
 }
 
 export function withTaskStoreLock<T>(operation: () => T): T {
@@ -269,11 +272,18 @@ export function reconcileScheduledTasks(
     const canonical = CANONICAL_SCHEDULER_TASKS.map((definition) => {
       const existing = latest.find((task) => task.id === definition.id);
       if (existing) {
+        const sameSchedule =
+          existing.enabled &&
+          existing.cron === definition.cron &&
+          existing.timezone === definition.timezone;
         return {
           ...existing,
           ...definition,
           schemaVersion: 2 as const,
-          nextRun: getNextRun(definition.cron, now, definition.timezone).toISOString(),
+          nextRun:
+            sameSchedule && existing.nextRun
+              ? existing.nextRun
+              : getNextRun(definition.cron, now, definition.timezone).toISOString(),
         };
       }
       return {
@@ -393,9 +403,13 @@ function validateTimezone(timezone: string): void {
   }
 }
 
-function zonedDateParts(date: Date, timezone: string): ZonedDateParts {
+// A single daily lookup may inspect 1,440 minutes in the same zone.
+// Retain just the latest formatter instead of allocating two per minute.
+let lastFormatter: { timezone: string; value: Intl.DateTimeFormat } | undefined;
+function cronFormatter(timezone: string): Intl.DateTimeFormat {
+  if (lastFormatter?.timezone === timezone) return lastFormatter.value;
   validateTimezone(timezone);
-  const parts = new Intl.DateTimeFormat('en-US', {
+  const value = new Intl.DateTimeFormat('en-US', {
     timeZone: timezone,
     hour12: false,
     minute: '2-digit',
@@ -403,7 +417,13 @@ function zonedDateParts(date: Date, timezone: string): ZonedDateParts {
     day: '2-digit',
     month: '2-digit',
     weekday: 'short',
-  }).formatToParts(date);
+  });
+  lastFormatter = { timezone, value };
+  return value;
+}
+
+function zonedDateParts(date: Date, timezone: string): ZonedDateParts {
+  const parts = cronFormatter(timezone).formatToParts(date);
   const get = (type: Intl.DateTimeFormatPartTypes): string =>
     parts.find((part) => part.type === type)?.value ?? '';
   const weekday = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].indexOf(get('weekday'));
@@ -549,7 +569,7 @@ function resolveSchedulerDeployProfile(runtimeRoot: string): DeployProfile {
 
 export async function executeCommand(
   command: SchedulerCommand,
-  options?: { taskId?: string },
+  options?: { taskId?: string; scheduledFor?: string },
 ): Promise<TaskResult> {
   const start = Date.now();
   const taskId = options?.taskId?.trim() || `task-${Date.now()}`;
@@ -557,6 +577,18 @@ export async function executeCommand(
   try {
     switch (command.type) {
       case 'git-pull-build': {
+        // Pull changes the source tree before deployment. The same mutation
+        // gate must run here, not only after git pull inside the pipeline.
+        const blocker = deploymentMutationBlocker('run');
+        if (blocker) {
+          return {
+            taskId,
+            success: false,
+            output: blocker,
+            error: blocker,
+            durationMs: Date.now() - start,
+          };
+        }
         const projectRoot = resolveSchedulerProjectRoot();
         logToFile(taskId, 'Starting git-pull-and-build');
 
@@ -656,7 +688,9 @@ export async function executeCommand(
 
       case 'builtin': {
         const { executeBuiltinSchedulerJob } = await import('./scheduler-builtins.js');
-        const result = await executeBuiltinSchedulerJob(command.job, process.env);
+        const result = await executeBuiltinSchedulerJob(command.job, process.env, {
+          scheduledFor: options?.scheduledFor,
+        });
         logToFile(taskId, result.output);
         return {
           taskId,
@@ -849,6 +883,74 @@ function runShell(
   });
 }
 
+function isLeaseOwnerAlive(leaseOwner: string | null): boolean {
+  if (!leaseOwner) return false;
+  // Pre-S4 leases contain only the PID. New leases also identify the attempt.
+  const pid = Number(leaseOwner.split(':')[0]);
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+function hasActiveRunLease(task: ScheduledTask, now: Date): boolean {
+  if (task.lastStatus !== 'running') return false;
+  if (!task.leaseExpiresAt) return false;
+  const expires = Date.parse(task.leaseExpiresAt);
+  if (!Number.isFinite(expires) || expires <= now.getTime()) return false;
+  return isLeaseOwnerAlive(task.leaseOwner);
+}
+
+/**
+ * S4.6 crash/retry: a persisted running task whose owner process exited or
+ * whose lease expired becomes failed and the same missed occurrence is made
+ * due again for the idempotent backup job. Never automatically repeat an
+ * arbitrary shell command whose side effects are unknown.
+ */
+export function recoverInterruptedScheduledTaskRuns(now: Date = new Date()): string[] {
+  try {
+    return withTaskStoreLock(() => {
+      const tasks = loadTasks();
+      const recovered: string[] = [];
+      let changed = false;
+      for (const task of tasks) {
+        if (task.enabled && !task.nextRun) {
+          task.nextRun = getNextRun(task.cron, now, task.timezone).toISOString();
+          changed = true;
+        }
+        if (task.lastStatus !== 'running') continue;
+        if (hasActiveRunLease(task, now)) continue;
+        const ownerAlive = isLeaseOwnerAlive(task.leaseOwner);
+        task.lastStatus = 'failed';
+        task.lastError = ownerAlive
+          ? 'interrupted run: lease expired'
+          : 'interrupted run: owner process exited';
+        task.finishedAt = now.toISOString();
+        task.leaseOwner = null;
+        task.leaseExpiresAt = null;
+        if (
+          task.command.type === 'builtin' &&
+          task.command.job === 'scheduled-backup' &&
+          task.lastScheduledFor &&
+          Date.parse(task.lastScheduledFor) <= now.getTime()
+        ) {
+          task.nextRun = task.lastScheduledFor;
+        }
+        recovered.push(task.id);
+        changed = true;
+      }
+      if (changed) saveTasks(tasks);
+      return recovered;
+    });
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('task store is locked')) return [];
+    throw error;
+  }
+}
+
 export function beginScheduledTaskRun(
   taskId: string,
   now: Date = new Date(),
@@ -859,11 +961,19 @@ export function beginScheduledTaskRun(
       const idx = tasks.findIndex((task) => task.id === taskId);
       if (idx === -1) return null;
       const task = tasks[idx];
-      const leaseExpires = task.leaseExpiresAt ? Date.parse(task.leaseExpiresAt) : 0;
-      if (task.lastStatus === 'running' && leaseExpires > now.getTime()) return null;
-
-      const scheduledFor = task.nextRun ?? now.toISOString();
-      if (task.lastScheduledFor === scheduledFor && task.lastStatus === 'success') return null;
+      // Another scheduler may have completed the due run since tick's snapshot.
+      if (!task.enabled || !task.nextRun || !(Date.parse(task.nextRun) <= now.getTime()))
+        return null;
+      const scheduledFor = task.nextRun;
+      if (
+        task.lastScheduledFor === scheduledFor &&
+        (task.lastStatus === 'success' || task.lastStatus === 'skipped')
+      ) {
+        task.nextRun = getNextRun(task.cron, now, task.timezone).toISOString();
+        saveTasks(tasks);
+        return null;
+      }
+      if (!isValidSchedulerTaskTransition(task.lastStatus, 'running')) return null;
 
       const nextRun = getNextRun(task.cron, now, task.timezone).toISOString();
       task.lastRun = now.toISOString();
@@ -872,7 +982,7 @@ export function beginScheduledTaskRun(
       task.lastError = null;
       task.lastStatus = 'running';
       task.lastScheduledFor = scheduledFor;
-      task.leaseOwner = `${process.pid}`;
+      task.leaseOwner = `${process.pid}:${randomUUID()}`;
       task.leaseExpiresAt = new Date(now.getTime() + 61 * 60 * 1000).toISOString();
       task.nextRun = nextRun;
       saveTasks(tasks);
@@ -884,26 +994,52 @@ export function beginScheduledTaskRun(
   }
 }
 
+export function ownsScheduledTaskRun(
+  taskId: string,
+  leaseOwner?: string,
+  scheduledFor?: string,
+): boolean {
+  if (!leaseOwner || !scheduledFor) return false;
+  const task = loadTasks().find((candidate) => candidate.id === taskId);
+  return (
+    !!task &&
+    task.leaseOwner === leaseOwner &&
+    task.lastScheduledFor === scheduledFor &&
+    hasActiveRunLease(task, new Date())
+  );
+}
+
 export async function completeScheduledTaskRun(
   taskId: string,
   taskName: string,
   nextRun: string,
   result: TaskResult,
+  leaseOwner: string | null,
 ): Promise<void> {
+  let applied = false;
+  const targetStatus = result.status ?? (result.success ? 'success' : 'failed');
   withTaskStoreLock(() => {
     const tasks = loadTasks();
     const idx = tasks.findIndex((task) => task.id === taskId);
     if (idx !== -1) {
-      tasks[idx].lastStatus = result.status ?? (result.success ? 'success' : 'failed');
+      // A completion from an attempt whose lease was already recovered must
+      // not overwrite the newer recovered/retried state.
+      if (!leaseOwner || tasks[idx].leaseOwner !== leaseOwner || result.taskId !== taskId) return;
+      if (!hasActiveRunLease(tasks[idx], new Date())) return;
+      if (!isValidSchedulerTaskTransition(tasks[idx].lastStatus, targetStatus)) return;
+      if (result.success !== (targetStatus === 'success' || targetStatus === 'skipped')) return;
+      tasks[idx].lastStatus = targetStatus;
       tasks[idx].lastError = result.error ?? (result.success ? null : result.output.slice(0, 500));
       tasks[idx].finishedAt = new Date().toISOString();
       tasks[idx].leaseOwner = null;
       tasks[idx].leaseExpiresAt = null;
       tasks[idx].runCount = (tasks[idx].runCount || 0) + 1;
-      tasks[idx].nextRun = nextRun;
+      // nextRun was persisted at claim. Do not undo a concurrent schedule edit.
       saveTasks(tasks);
+      applied = true;
     }
   });
+  if (!applied) return;
 
   try {
     await appendBlock('system', {
@@ -911,12 +1047,13 @@ export async function completeScheduledTaskRun(
       kind: 'scheduler_task',
       source: 'memphis-scheduler',
       schemaVersion: 1,
-      content: `Scheduled task "${taskName}" (${taskId}): ${result.success ? 'SUCCESS' : 'FAILED'}`,
-      tags: ['scheduler', 'task', result.success ? 'success' : 'failed'],
+      content: `Scheduled task "${taskName}" (${taskId}): ${targetStatus.toUpperCase()}`,
+      tags: ['scheduler', 'task', targetStatus],
       metadata: {
         taskId,
         taskName,
         success: result.success,
+        status: targetStatus,
         output: result.output.slice(0, 500),
         error: result.error,
         durationMs: result.durationMs,
@@ -993,7 +1130,9 @@ export class MemphisScheduler {
 
   start(): void {
     if (this.timer) return;
-    this.timer = setInterval(() => void this.tick(), this.intervalMs);
+    this.timer = setInterval(() => {
+      void this.tick().catch(() => console.error('[scheduler] tick failed, check the task store'));
+    }, this.intervalMs);
     if (typeof this.timer === 'object' && 'unref' in this.timer) {
       this.timer.unref();
     }
@@ -1010,17 +1149,11 @@ export class MemphisScheduler {
     if (this.tickInFlight) return;
     this.tickInFlight = true;
     try {
-      const tasks = loadTasks().filter((t) => t.enabled);
       const now = new Date();
+      recoverInterruptedScheduledTaskRuns(now);
+      const tasks = loadTasks().filter((t) => t.enabled);
       for (const task of tasks) {
-        if (!task.nextRun) {
-          task.nextRun = getNextRun(task.cron, now, task.timezone).toISOString();
-        }
-        const leaseExpired =
-          task.lastStatus === 'running' &&
-          task.leaseExpiresAt !== null &&
-          Date.parse(task.leaseExpiresAt) <= now.getTime();
-        if (now >= new Date(task.nextRun) || leaseExpired) {
+        if (task.nextRun && Date.parse(task.nextRun) <= now.getTime()) {
           await this.runTask(task);
         }
       }
@@ -1041,8 +1174,17 @@ export class MemphisScheduler {
       }
     }
 
-    const result = await executeCommand(prepared.task.command, { taskId: prepared.task.id });
-    await completeScheduledTaskRun(prepared.task.id, prepared.task.name, prepared.nextRun, result);
+    const result = await executeCommand(prepared.task.command, {
+      taskId: prepared.task.id,
+      scheduledFor: prepared.task.lastScheduledFor ?? undefined,
+    });
+    await completeScheduledTaskRun(
+      prepared.task.id,
+      prepared.task.name,
+      prepared.nextRun,
+      result,
+      prepared.task.leaseOwner,
+    );
   }
 
   private resolveExecutionTarget(): SchedulerExecutionTarget {
@@ -1072,6 +1214,8 @@ export class MemphisScheduler {
           command: task.command,
           nextRun,
           triggeredAt: task.lastRun ?? new Date().toISOString(),
+          scheduledFor: task.lastScheduledFor ?? undefined,
+          leaseOwner: task.leaseOwner ?? undefined,
           source: 'scheduler.tick',
         },
       });

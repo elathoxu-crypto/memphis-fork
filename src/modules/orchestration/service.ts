@@ -10,15 +10,31 @@ import {
   type ProviderTraceAttempt,
   type ProviderCascadeResult,
 } from '../../core/types.js';
+import {
+  assertOfflineRequestFits,
+  buildOfflineFallbackPrompt,
+  isFreshUserExchange,
+  localFallbackEnabled,
+  offlineFallbackNotice,
+  offlineOutputTokens,
+  type OfflineFallbackCandidate,
+} from '../../gateway/offline-local-fallback.js';
 import { metrics } from '../../infra/logging/metrics.js';
 import { withProviderBudget } from '../../infra/runtime/provider-budget-ledger.js';
 import {
   sanitizeDegradationReason,
   validateProviderName,
 } from '../../infra/security/sanitizers.js';
-import { classifyProviderCredential, describeCredentialState } from '../../providers/credential-state.js';
+import { classifyProviderCredential } from '../../providers/credential-state.js';
+import {
+  projectProviderHealth,
+  providerHealthErrorFailure,
+  providerHealthFailure,
+} from '../../providers/health-projection.js';
 import { resolveProviderKey } from '../../providers/index.js';
 import type { ChatOptions } from '../../providers/index.js';
+import { codexLocalFallbackReason } from '../../providers/openai-codex/client.js';
+import { projectPublicOperationError } from '../../providers/public-error-projection.js';
 import { normalizeRuntimeProvider, type RuntimeProvider } from '../../providers/runtime.js';
 
 /**
@@ -215,6 +231,27 @@ export class OrchestrationService {
     return [...this.cascadeOrder];
   }
 
+  /** Local-only fallback deliberately requires the configured cascade to opt
+   * into Ollama. A configured paid provider and the echo fallback are not
+   * equivalent to a working on-device model. No network probe is sent here. */
+  public getOfflineFallbackProvider(
+    primary: string,
+    rawEnv: NodeJS.ProcessEnv = process.env,
+  ): OfflineFallbackCandidate | undefined {
+    if (primary !== 'openai' || !localFallbackEnabled(rawEnv)) return undefined;
+    const position = this.cascadeOrder.indexOf('ollama');
+    const provider = this.providers.get('ollama');
+    if (
+      position < 0 ||
+      !provider ||
+      !provider.isConfigured() ||
+      provider.isLocalEndpoint?.() !== true ||
+      this.providerPolicy.isInCooldown('ollama')
+    )
+      return undefined;
+    return { provider, tier: position + 2 };
+  }
+
   /** Current default provider — reflects any runtime hot-swaps. */
   public getDefaultProvider(): ProviderName {
     return this.currentDefaultProvider;
@@ -340,11 +377,13 @@ export class OrchestrationService {
       }
     };
     push(resolvedRequested);
-    push(this.currentDefaultProvider);
-    for (const name of this.cascadeOrder) push(name);
+    if (resolvedRequested !== 'openai') {
+      push(this.currentDefaultProvider);
+      for (const name of this.cascadeOrder) push(name);
+    }
     // local-fallback is the always-succeeds terminator; make sure it's in the
     // walk even if the operator omitted it from cascadeOrder and default.
-    push('local-fallback');
+    if (resolvedRequested !== 'openai') push('local-fallback');
 
     const skipReasons: string[] = [];
     for (let i = 0; i < walk.length; i += 1) {
@@ -376,6 +415,14 @@ export class OrchestrationService {
             )
           : undefined,
       };
+    }
+
+    if (resolvedRequested === 'openai') {
+      throw new AppError(
+        'PROVIDER_UNAVAILABLE',
+        'OpenAI provider unavailable; automatic local fallback requires a verified pre-result failure.',
+        503,
+      );
     }
 
     // Only reachable if local-fallback isn't registered at all — treat as a
@@ -431,7 +478,7 @@ export class OrchestrationService {
     // count; the loop can never iterate past it.
     const primary = this.resolveRuntimeProvider(input.provider, strategy);
     const candidates: RuntimeProvider[] = [primary];
-    if (failoverEnabled) {
+    if (failoverEnabled && primary.name !== 'openai') {
       const seen = new Set<ProviderName>([primary.name as ProviderName]);
       for (const name of this.cascadeOrder) {
         if (seen.has(name)) continue;
@@ -444,26 +491,52 @@ export class OrchestrationService {
     }
 
     let lastError: unknown;
-    let failoverFrom: { name: ProviderName; reason: string } | null = null;
+    let failoverFrom: { name: ProviderName; reason: string; latencyMs?: number } | null = null;
 
     for (const candidate of candidates) {
       const started = Date.now();
       try {
-        const response = await candidate.chat(messages, opts);
+        const isLocalRecovery = candidate.name === 'ollama' && failoverFrom?.name === 'openai';
+        const localReason = isLocalRecovery
+          ? (failoverFrom?.reason as 'account-credits-exhausted' | 'transport-unavailable')
+          : undefined;
+        const chosenOpts = isLocalRecovery
+          ? {
+              model: candidate.defaultModel(),
+              maxTokens: offlineOutputTokens(opts.maxTokens),
+              systemPrompt: buildOfflineFallbackPrompt(candidate.defaultModel(), opts.systemPrompt),
+            }
+          : opts;
+        if (isLocalRecovery) {
+          assertOfflineRequestFits(
+            chosenOpts.systemPrompt!,
+            messages,
+            chosenOpts.maxTokens!,
+            rawEnv,
+          );
+        }
+        const response = await candidate.chat(messages, chosenOpts);
+        if (isLocalRecovery && response.tool_calls?.length) {
+          throw new AppError(
+            'VALIDATION_ERROR',
+            'Local offline mode cannot execute tools; no action was taken.',
+            400,
+          );
+        }
         let output = response.content;
         // Successful response after a previous timeout — stamp the
         // failover + emit audit event so operator sees the automatic
         // recovery in chat output + security-audit chain.
         if (failoverFrom) {
-          output = appendFailoverStamp(
-            output,
-            { name: candidate.name as ProviderName, model: response.model },
-            failoverFrom,
-          );
+          output = localReason
+            ? `${output}\n\n${offlineFallbackNotice(localReason, response.model)}`
+            : appendFailoverStamp(
+                output,
+                { name: candidate.name as ProviderName, model: response.model },
+                failoverFrom,
+              );
           try {
-            const { writeSecurityAudit } = await import(
-              '../../infra/logging/security-audit.js'
-            );
+            const { writeSecurityAudit } = await import('../../infra/logging/security-audit.js');
             writeSecurityAudit(
               {
                 action: 'provider.failover',
@@ -495,9 +568,43 @@ export class OrchestrationService {
               }
             : undefined,
           timingMs: Date.now() - started,
+          ...(isLocalRecovery
+            ? {
+                trace: {
+                  strategy,
+                  requestedProvider: input.provider ?? 'auto',
+                  attempts: [
+                    {
+                      provider: 'openai',
+                      attempt: 1,
+                      viaFallback: false,
+                      ok: false,
+                      errorCode: localReason!,
+                      latencyMs: failoverFrom?.latencyMs ?? 0,
+                    },
+                    {
+                      provider: 'ollama',
+                      attempt: 1,
+                      viaFallback: true,
+                      ok: true,
+                      latencyMs: Date.now() - started,
+                    },
+                  ],
+                },
+              }
+            : {}),
         };
       } catch (err) {
         lastError = err;
+        if (candidate.name === 'openai') {
+          const reason = codexLocalFallbackReason(err);
+          const local = this.getOfflineFallbackProvider(candidate.name, rawEnv);
+          if (!failoverEnabled || !reason || !local || !isFreshUserExchange(messages)) throw err;
+          failoverFrom = { name: 'openai', reason, latencyMs: Date.now() - started };
+          candidates.push(local.provider);
+          continue;
+        }
+        if (failoverFrom?.name === 'openai') throw err; // no retry or paid alternative after local failure
         // Non-timeout errors propagate immediately — auth failures,
         // 400 bad-request, validation errors would all fail the same
         // way on the next provider, so we don't waste a roundtrip.
@@ -532,11 +639,12 @@ export class OrchestrationService {
     input: GenerateInput,
     trace: ProviderTraceAttempt[],
     viaFallback: boolean,
+    retryCount = this.maxRetries,
   ): Promise<GenerateResult> {
     let attempt = 0;
     let lastError: unknown;
 
-    while (attempt <= this.maxRetries) {
+    while (attempt <= retryCount) {
       const started = Date.now();
       try {
         // Codex Round 6 P1 fix (PR #121): cost-cap + breaker gates
@@ -547,18 +655,37 @@ export class OrchestrationService {
         admitProviderCall(provider.name);
 
         const out = await withProviderBudget({
-          provider: provider.name, model: input.model ?? provider.defaultModel(), env: process.env,
-          input: { input: input.input, messages: input.messages, system: input.systemPrompt, tools: input.tools },
+          provider: provider.name,
+          model: input.model ?? provider.defaultModel(),
+          env: process.env,
+          input: {
+            input: input.input,
+            messages: input.messages,
+            system: input.systemPrompt,
+            tools: input.tools,
+          },
           outputTokens: input.options?.maxTokens,
-          invoke: (maxTokens) => provider.generate(maxTokens === undefined ? input : {
-            ...input, options: { ...input.options, maxTokens },
-          }),
-          usage: (response) => response.usage ? {
-            total: response.usage.totalTokens ??
-              (response.usage.inputTokens !== undefined && response.usage.outputTokens !== undefined
-                ? response.usage.inputTokens + response.usage.outputTokens : undefined),
-            estimated: response.usage.estimated,
-          } : undefined,
+          invoke: (maxTokens) =>
+            provider.generate(
+              maxTokens === undefined
+                ? input
+                : {
+                    ...input,
+                    options: { ...input.options, maxTokens },
+                  },
+            ),
+          usage: (response) =>
+            response.usage
+              ? {
+                  total:
+                    response.usage.totalTokens ??
+                    (response.usage.inputTokens !== undefined &&
+                    response.usage.outputTokens !== undefined
+                      ? response.usage.inputTokens + response.usage.outputTokens
+                      : undefined),
+                  estimated: response.usage.estimated,
+                }
+              : undefined,
         });
         const latencyMs = Date.now() - started;
         metrics.recordProviderCall(provider.name, true, latencyMs);
@@ -590,7 +717,9 @@ export class OrchestrationService {
       } catch (error) {
         const latencyMs = Date.now() - started;
         metrics.recordProviderCall(provider.name, false, latencyMs);
-        this.providerPolicy.markFailure(provider.name);
+        if (!(provider.name === 'openai' && codexLocalFallbackReason(error))) {
+          this.providerPolicy.markFailure(provider.name);
+        }
         // Codex Round 6 P1 fix (PR #122): only count TRANSIENT failures
         // against the breaker. A validation/4xx burst must not trip it
         // and force unrelated healthy requests to fail fast.
@@ -599,22 +728,26 @@ export class OrchestrationService {
         // errors — reuse that classification.
         try {
           const { recordProviderOutcome } = await import('../../infra/runtime/circuit-breaker.js');
-          const budgetDenied = error instanceof AppError && error.details?.source === 'provider-budget';
+          const budgetDenied =
+            error instanceof AppError && error.details?.source === 'provider-budget';
           recordProviderOutcome(provider.name, false, process.env, Date.now(), {
             countAsTrip: isRetryable(error) && !budgetDenied,
           });
-        } catch { /* best-effort */ }
+        } catch {
+          /* best-effort */
+        }
+        const publicError = projectPublicOperationError(error);
         trace.push({
           attempt: attempt + 1,
           provider: provider.name,
           viaFallback,
           ok: false,
           latencyMs,
-          errorCode: error instanceof AppError ? error.code : 'INTERNAL_ERROR',
-          errorMessage: error instanceof Error ? error.message : String(error),
+          errorCode: publicError.code,
+          errorMessage: publicError.message,
         });
         lastError = error;
-        if (!isRetryable(error) || attempt === this.maxRetries) {
+        if (!isRetryable(error) || attempt === retryCount || provider.name === 'openai') {
           break;
         }
 
@@ -654,6 +787,41 @@ export class OrchestrationService {
         },
       };
     } catch (primaryError) {
+      const requested =
+        input.provider && input.provider !== 'auto' ? input.provider : this.currentDefaultProvider;
+      if (primary?.name === 'openai' || requested === 'openai') {
+        const reason = codexLocalFallbackReason(primaryError);
+        const local = this.getOfflineFallbackProvider('openai');
+        const messages =
+          input.messages ?? (input.input ? [{ role: 'user' as const, content: input.input }] : []);
+        if (!reason || !local || !isFreshUserExchange(messages)) throw primaryError;
+        const model = local.provider.defaultModel();
+        const systemPrompt = buildOfflineFallbackPrompt(model, input.systemPrompt);
+        const maxTokens = offlineOutputTokens(input.options?.maxTokens);
+        assertOfflineRequestFits(systemPrompt, messages, maxTokens, process.env);
+        const out = await this.tryGenerateWithRetry(
+          local.provider,
+          {
+            ...input,
+            model,
+            tools: undefined,
+            systemPrompt,
+            options: { ...input.options, maxTokens },
+          },
+          trace,
+          true,
+          0,
+        );
+        return {
+          ...out,
+          output: `${out.output}\n\n${offlineFallbackNotice(reason, model)}`,
+          trace: {
+            strategy: input.strategy ?? 'default',
+            requestedProvider: input.provider ?? 'auto',
+            attempts: trace,
+          },
+        };
+      }
       const fallbackName = this.deps.fallbackProvider;
       if (!fallbackName) {
         throw primaryError;
@@ -705,46 +873,60 @@ export class OrchestrationService {
    */
   public async providersHealth() {
     const providerList = [...this.providers.values()];
-    const checks = await Promise.allSettled(providerList.map((provider) => provider.healthCheck()));
-
+    // Promise.resolve().then also captures a provider that throws synchronously.
+    const checks = await Promise.allSettled(
+      providerList.map((provider) => Promise.resolve().then(() => provider.healthCheck())),
+    );
     return checks.map((result, idx) => {
       const provider = providerList[idx];
-
-      // `resolveProviderKey` returns undefined both for "provider takes
-      // no credential" (local-fallback, ollama — no mapping exists) and
-      // for "credential missing". `PROVIDERS_REQUIRING_CREDENTIAL`
-      // separates the two so we do not report `missing` for a provider
-      // that was never supposed to have a key.
-      const resolvedKey = resolveProviderKey(provider.name);
-      const needsCredential = PROVIDERS_REQUIRING_CREDENTIAL.has(provider.name);
-      const credentialState = classifyProviderCredential(resolvedKey);
-      const credentialDetail = needsCredential && credentialState !== 'present'
-        ? describeCredentialState(credentialState)
-        : undefined;
-
-      if (result.status === 'fulfilled') {
-        return {
-          ...result.value,
-          // Only credential-bearing providers carry the field. For the
-          // rest there is no key to be in any state, and reporting
-          // `missing` would read as a fault.
-          ...(needsCredential
-            ? {
-                credentialState,
-                // Keep a healthy cascade quiet: only explain when the
-                // credential is the problem.
-                ...(credentialDetail ? { error: credentialDetail } : {}),
-              }
-            : {}),
+      let health: ReturnType<typeof projectProviderHealth>;
+      try {
+        health =
+          result.status === 'fulfilled'
+            ? projectProviderHealth(provider.name, result.value)
+            : { name: provider.name, ok: false, ...providerHealthErrorFailure(result.reason) };
+      } catch {
+        // A malformed result/getter cannot make the public status route throw
+        // raw adapter text or copy an arbitrary object into its response.
+        health = {
+          name: provider.name,
+          ok: false,
+          ...providerHealthFailure('PROVIDER_HEALTH_FAILED'),
         };
       }
 
-      return {
-        name: provider.name,
-        ok: false,
-        error: result.reason instanceof Error ? result.reason.message : 'Unknown provider error',
-        ...(needsCredential ? { credentialState } : {}),
-      };
+      // Local and Codex-auth providers need no Memphis API credential. Avoid
+      // inspecting vault/env material for those providers at all.
+      if (!PROVIDERS_REQUIRING_CREDENTIAL.has(provider.name)) return health;
+      try {
+        const credentialState = classifyProviderCredential(resolveProviderKey(provider.name));
+        if (credentialState === 'present') return { ...health, credentialState };
+        // Keep the actual measured health result and a verified transport
+        // failure; report credential issues alongside, not as invented auth.
+        if (
+          health.errorCode &&
+          !health.ok &&
+          !['PROVIDER_UNAVAILABLE', 'PROVIDER_NOT_CONFIGURED', 'PROVIDER_HEALTH_FAILED'].includes(
+            health.errorCode,
+          )
+        ) {
+          return { ...health, credentialState };
+        }
+        return {
+          ...health,
+          credentialState,
+          ...providerHealthFailure(
+            credentialState === 'missing'
+              ? 'PROVIDER_CREDENTIAL_MISSING'
+              : 'PROVIDER_CREDENTIAL_PLACEHOLDER',
+          ),
+        };
+      } catch {
+        // An unavailable credential check is not proof of a missing key.
+        return health.ok || !health.errorCode
+          ? { ...health, ...providerHealthFailure('PROVIDER_CREDENTIAL_STATUS_UNAVAILABLE') }
+          : health;
+      }
     });
   }
 

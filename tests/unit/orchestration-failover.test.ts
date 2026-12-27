@@ -21,6 +21,7 @@ function createMockProvider(
   return {
     name,
     isConfigured: () => true,
+    ...(name === 'ollama' ? { isLocalEndpoint: () => true } : {}),
     isAvailable: async () => true,
     listModels: async () => [`${name}-model`],
     defaultModel: () => `${name}-model`,
@@ -117,9 +118,7 @@ describe('OrchestrationService.chat() — provider auto-failover', () => {
       providers: [minimax, anthropic],
       cascadeOrder: ['minimax', 'anthropic'],
     });
-    await expect(
-      orchestration.chat({ messages, provider: 'minimax' }),
-    ).rejects.toThrow(/401/);
+    await expect(orchestration.chat({ messages, provider: 'minimax' })).rejects.toThrow(/401/);
     expect(anthropic.chat).not.toHaveBeenCalled();
   });
 
@@ -161,9 +160,9 @@ describe('OrchestrationService.chat() — provider auto-failover', () => {
       providers: [minimax, anthropic],
       cascadeOrder: ['minimax', 'anthropic'],
     });
-    await expect(
-      orchestration.chat({ messages, provider: 'minimax' }),
-    ).rejects.toThrow(/timed out/);
+    await expect(orchestration.chat({ messages, provider: 'minimax' })).rejects.toThrow(
+      /timed out/,
+    );
   });
 
   it('respects MEMPHIS_PROVIDER_AUTO_FAILOVER=0 — no cascade walk', async () => {
@@ -180,9 +179,148 @@ describe('OrchestrationService.chat() — provider auto-failover', () => {
       providers: [minimax, anthropic],
       cascadeOrder: ['minimax', 'anthropic'],
     });
-    await expect(
-      orchestration.chat({ messages, provider: 'minimax' }),
-    ).rejects.toThrow(/timed out/);
+    await expect(orchestration.chat({ messages, provider: 'minimax' })).rejects.toThrow(
+      /timed out/,
+    );
     expect(anthropic.chat).not.toHaveBeenCalled();
+  });
+});
+
+describe('OpenAI local-only failover', () => {
+  const messages = [{ role: 'user' as const, content: 'short fixture question' }];
+  afterEach(() => vi.unstubAllEnvs());
+
+  it('uses loopback Ollama instead of a paid earlier candidate, with tools disabled', async () => {
+    const { CodexProviderError } = await import('../../src/providers/openai-codex/client.js');
+    vi.stubEnv('OLLAMA_URL', 'http://127.0.0.1:11434');
+    vi.stubEnv('OLLAMA_NUM_CTX', '4096');
+    const openai = createMockProvider(
+      'openai',
+      vi
+        .fn()
+        .mockRejectedValue(new CodexProviderError('CODEX_NETWORK_UNAVAILABLE_BEFORE_RESULT', true)),
+    );
+    const paid = createMockProvider('anthropic');
+    const ollama = createMockProvider('ollama');
+    const echo = createMockProvider('local-fallback');
+    const orchestration = new OrchestrationService({
+      defaultProvider: 'openai',
+      providers: [openai, paid, ollama, echo],
+      cascadeOrder: ['anthropic', 'ollama', 'local-fallback'],
+    });
+    const result = await orchestration.chat({
+      messages,
+      provider: 'openai',
+      model: 'gpt-6-luna',
+      systemPrompt: 'Use only actual facts.',
+      tools: [{ name: 'fixture', description: 'fixture', inputSchema: {} }],
+    });
+    expect(result.providerUsed).toBe('ollama');
+    expect(result.output).toContain('Tryb lokalny');
+    expect(result.trace?.attempts).toMatchObject([
+      { provider: 'openai', ok: false, viaFallback: false },
+      { provider: 'ollama', ok: true, viaFallback: true },
+    ]);
+    expect(ollama.chat).toHaveBeenCalledWith(
+      messages,
+      expect.objectContaining({ model: 'ollama-model', maxTokens: 256 }),
+    );
+    expect(ollama.chat).toHaveBeenCalledWith(
+      messages,
+      expect.not.objectContaining({ tools: expect.anything() }),
+    );
+    expect(paid.chat).not.toHaveBeenCalled();
+    expect(echo.chat).not.toHaveBeenCalled();
+  });
+
+  it('provider-only generate never tries the configured paid fallback after OpenAI failure', async () => {
+    const { CodexProviderError } = await import('../../src/providers/openai-codex/client.js');
+    vi.stubEnv('OLLAMA_URL', 'http://127.0.0.1:11434');
+    vi.stubEnv('OLLAMA_NUM_CTX', '4096');
+    const openai = createMockProvider('openai');
+    openai.generate = vi.fn().mockRejectedValue(new CodexProviderError('CODEX_NO_CREDITS', true));
+    const paid = createMockProvider('anthropic');
+    const ollama = createMockProvider('ollama');
+    const orchestration = new OrchestrationService({
+      defaultProvider: 'openai',
+      fallbackProvider: 'anthropic',
+      providers: [openai, paid, ollama],
+      cascadeOrder: ['anthropic', 'ollama'],
+    });
+    const result = await orchestration.generate({
+      input: 'fixture question',
+      provider: 'openai',
+      model: 'gpt-6-luna',
+      tools: [{ name: 'fixture', description: 'fixture', inputSchema: {} }],
+    });
+    expect(result.providerUsed).toBe('ollama');
+    expect(result.output).toContain('Tryb lokalny');
+    expect(ollama.generate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        model: 'ollama-model',
+        tools: undefined,
+        options: expect.objectContaining({ maxTokens: 256 }),
+      }),
+    );
+    expect(paid.generate).not.toHaveBeenCalled();
+    openai.generate = vi.fn().mockRejectedValue(new CodexProviderError('CODEX_NO_CREDITS', false));
+    await expect(
+      orchestration.generate({ input: 'ambiguous', provider: 'openai' }),
+    ).rejects.toMatchObject({ safeForLocalFallback: false });
+    expect(ollama.generate).toHaveBeenCalledOnce();
+    expect(paid.generate).not.toHaveBeenCalled();
+  });
+
+  it('refuses a previously remote bound adapter or proxy even if the configured URL looks local', async () => {
+    const { CodexProviderError } = await import('../../src/providers/openai-codex/client.js');
+    vi.stubEnv('OLLAMA_URL', 'http://127.0.0.1:11434');
+    const openai = createMockProvider(
+      'openai',
+      vi
+        .fn()
+        .mockRejectedValue(new CodexProviderError('CODEX_NETWORK_UNAVAILABLE_BEFORE_RESULT', true)),
+    );
+    const remote = createMockProvider('ollama');
+    remote.isLocalEndpoint = () => false;
+    const orchestration = new OrchestrationService({
+      defaultProvider: 'openai',
+      providers: [openai, remote],
+      cascadeOrder: ['ollama'],
+    });
+    await expect(orchestration.chat({ messages, provider: 'openai' })).rejects.toBeInstanceOf(
+      CodexProviderError,
+    );
+    expect(remote.chat).not.toHaveBeenCalled();
+    remote.isLocalEndpoint = () => true;
+    vi.stubEnv('HTTP_PROXY', 'http://example.invalid:8080');
+    await expect(orchestration.chat({ messages, provider: 'openai' })).rejects.toBeInstanceOf(
+      CodexProviderError,
+    );
+    expect(remote.chat).not.toHaveBeenCalled();
+  });
+
+  it('does not retry partial/ambiguous errors or nonloopback configuration', async () => {
+    const { CodexProviderError } = await import('../../src/providers/openai-codex/client.js');
+    const local = createMockProvider('ollama');
+    const paid = createMockProvider('anthropic');
+    for (const [url, error] of [
+      ['http://127.0.0.1:11434', new CodexProviderError('CODEX_NO_CREDITS', false)],
+      ['http://127.0.0.1:11434', new CodexProviderError('CODEX_TURN_FAILED')],
+      [
+        'http://example.invalid:11434',
+        new CodexProviderError('CODEX_NETWORK_UNAVAILABLE_BEFORE_RESULT', true),
+      ],
+    ] as const) {
+      vi.stubEnv('OLLAMA_URL', url);
+      const openai = createMockProvider('openai', vi.fn().mockRejectedValue(error));
+      const orchestration = new OrchestrationService({
+        defaultProvider: 'openai',
+        providers: [openai, paid, local],
+        cascadeOrder: ['anthropic', 'ollama'],
+      });
+      await expect(orchestration.chat({ messages, provider: 'openai' })).rejects.toBe(error);
+    }
+    expect(local.chat).not.toHaveBeenCalled();
+    expect(paid.chat).not.toHaveBeenCalled();
   });
 });

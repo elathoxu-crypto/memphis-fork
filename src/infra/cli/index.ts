@@ -11,20 +11,21 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { executeCommand } from './dispatcher.js';
+import { installCliGlobalErrorHandlers, resolveCliFailure } from './error-boundary.js';
 import { parseCommand } from './parser.js';
+import { verifyWriterAdmission } from '../runtime/writer-admission.js';
 import { checkDependencies } from './utils/dependencies.js';
-import { LOG_LEVEL, NODE_ENV } from '../../config/env-registry.js';
+import { NODE_ENV } from '../../config/env-registry.js';
 import { ensureDir, getDataDir } from '../../config/paths.js';
-import { formatCliError, toAppError } from '../../core/errors.js';
 import { loadDotEnvFromInstallRoot } from '../config/env.js';
 import { resolveVaultSecrets } from '../config/vault-resolve.js';
-import { resolveExitCode } from '../runtime/exit-codes.js';
 import { healAllSensitiveFiles } from '../storage/secure-file.js';
 
 const FIRST_RUN_MARKER = resolve(getDataDir(), '.first-run-checks');
 
 async function runFirstRunDependencyChecks(): Promise<void> {
-  if (NODE_ENV.read(process.env) === 'test' || process.env.MEMPHIS_SKIP_FIRST_RUN_CHECKS === '1') return;
+  if (NODE_ENV.read(process.env) === 'test' || process.env.MEMPHIS_SKIP_FIRST_RUN_CHECKS === '1')
+    return;
   if (existsSync(FIRST_RUN_MARKER)) return;
 
   const checks = await checkDependencies({ rawEnv: process.env });
@@ -55,11 +56,21 @@ function withSafeProcessArgv(argv: string[]): () => void {
 }
 
 export async function runCli(argv: string[] = process.argv ?? []): Promise<void> {
+  if (process.env.MEMPHIS_CODE_CUTOVER_MODE?.trim()) {
+    console.error(
+      'Code-only cutover: use the dedicated native conversation entrypoint; ordinary CLI is not enrolled.',
+    );
+    process.exitCode = 75;
+    return;
+  }
   const normalizedArgv = argv.length > 0 ? argv : [process.execPath ?? 'node', 'memphis'];
   const restoreProcessArgv = withSafeProcessArgv(normalizedArgv);
 
   try {
     const args = parseCommand(normalizedArgv);
+    const surface =
+      args.command === 'serve' ? 'ts-service' : args.command === 'worker' ? 'worker' : 'ts-cli';
+    verifyWriterAdmission(getDataDir(), [surface], process.env);
 
     if (args.safeMode) {
       process.env.MEMPHIS_SAFE_MODE = 'true';
@@ -146,34 +157,15 @@ export async function runCli(argv: string[] = process.argv ?? []): Promise<void>
 const entryPath = process.argv[1] ? resolve(process.argv[1]) : undefined;
 const modulePath = fileURLToPath(import.meta.url);
 
-// Global error handlers to prevent silent crashes
-process.on('uncaughtException', (error: Error) => {
-  console.error(`[memphis] uncaught exception: ${error.message}`);
-  if (LOG_LEVEL.read(process.env) === 'debug') {
-    console.error(error.stack);
-  }
-  process.exit(1);
-});
-
-process.on('unhandledRejection', (reason: unknown) => {
-  const message = reason instanceof Error ? reason.message : String(reason);
-  console.error(`[memphis] unhandled rejection: ${message}`);
-  if (LOG_LEVEL.read(process.env) === 'debug' && reason instanceof Error) {
-    console.error(reason.stack);
-  }
-  process.exit(1);
-});
+// Keep global failures visible without exporting raw exceptions or stacks.
+installCliGlobalErrorHandlers();
 
 if (entryPath === modulePath) {
   runCli().catch((error) => {
-    const exitCode = resolveExitCode(error);
-    if (exitCode !== 1) {
-      console.error(error instanceof Error ? error.message : String(error));
-      process.exit(exitCode);
-    }
-    const verbose = process.argv?.includes('--verbose') ?? false;
-    const appError = toAppError(error);
-    console.error(formatCliError(error, { verbose }));
-    process.exit(appError.statusCode >= 500 ? 4 : 2);
+    const failure = resolveCliFailure(error, {
+      verbose: process.argv?.includes('--verbose') ?? false,
+    });
+    console.error(failure.output);
+    process.exit(failure.exitCode);
   });
 }

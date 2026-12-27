@@ -153,6 +153,8 @@ export function newLoopState(): LoopState {
 }
 
 export type AgentPromptOptions = {
+  /** Current user request for local relevant-memory projection. */
+  userPrompt?: string;
   availableTools?: string[];
   cognitiveContext?: string;
   recalledMemory?: Array<{ content: string; score: number }>;
@@ -191,7 +193,7 @@ export function buildRuntimeSystemPrompt(options: AgentPromptOptions = {}): stri
 
     const soulMemory = loadSoulMemory(rawEnv);
     if (soulMemory && !isSoulMemoryEmpty(soulMemory)) {
-      soulParts.push(buildSoulMemoryFragment(soulMemory));
+      soulParts.push(buildSoulMemoryFragment(soulMemory, options.userPrompt));
     } else {
       soulParts.push(buildSoulBootPrompt(manifest));
     }
@@ -387,13 +389,42 @@ export async function runAgentLoop(options: {
     const reply =
       'Zatrzymałem tę odpowiedź po upływie czasu. Część działań mogła już zostać wykonana; nie zakładam, że zadanie jest skończone. Poproś mnie o sprawdzenie i kontynuację.';
     workingMessages.push({ role: 'assistant', content: reply });
-    return { reply, messages: workingMessages, haltReason: 'turn_deadline_exceeded', usage };
+    return {
+      reply,
+      messages: workingMessages,
+      haltReason: 'turn_deadline_exceeded',
+      usage,
+      ...(effectiveContextWindow !== undefined ? { effectiveContextWindow } : {}),
+    };
   };
   // Sprint 0.2: snapshot of the most recent tool results, used by the
   // confabulation detector to compare the model's eventual claim against
   // tool reality. Reset on each new tool batch so we always check
   // freshest evidence.
   let lastToolResults: ToolResultSnapshot[] = [];
+  // The context guard can reject a continuation after side effects have
+  // already happened. Return a truthful partial-work stop with the existing
+  // transcript so persistence/audit don't lose the evidence or replay tools.
+  const haltAfterContextLimit = (error: unknown): AgentLoopResult | undefined => {
+    if (
+      lastToolResults.length === 0 ||
+      !(error instanceof AppError) ||
+      error.code !== 'VALIDATION_ERROR' ||
+      error.details?.source !== 'context-window-guard'
+    ) {
+      return undefined;
+    }
+    const reply =
+      'Zatrzymałem odpowiedź po osiągnięciu limitu kontekstu. Część działań mogła już zostać wykonana; przed ponowieniem sprawdź ich wyniki.';
+    workingMessages.push({ role: 'assistant', content: reply });
+    return {
+      reply,
+      messages: workingMessages,
+      haltReason: 'context_budget_exceeded',
+      usage,
+      ...(effectiveContextWindow !== undefined ? { effectiveContextWindow } : {}),
+    };
+  };
 
   for (;;) {
     const remaining = deadline === undefined ? undefined : deadline - Date.now();
@@ -435,17 +466,25 @@ export async function runAgentLoop(options: {
         ]);
       } catch (error) {
         if (turnDeadlineReached) return stopForDeadline();
+        const halt = haltAfterContextLimit(error);
+        if (halt) return halt;
         throw error;
       } finally {
         if (timer) clearTimeout(timer);
       }
     } else {
-      response = await options.llm.complete(request);
+      try {
+        response = await options.llm.complete(request);
+      } catch (error) {
+        const halt = haltAfterContextLimit(error);
+        if (halt) return halt;
+        throw error;
+      }
     }
     usage = mergeTokenUsage(usage, response.usage);
     if (
       typeof response.effectiveContextWindow === 'number' &&
-      Number.isFinite(response.effectiveContextWindow) &&
+      Number.isSafeInteger(response.effectiveContextWindow) &&
       response.effectiveContextWindow > 0
     ) {
       effectiveContextWindow =
@@ -493,19 +532,13 @@ export async function runAgentLoop(options: {
         messages: workingMessages,
         usage,
         finishReason: response.finishReason,
+        ...(effectiveContextWindow !== undefined ? { effectiveContextWindow } : {}),
       };
     }
 
     // A provider may finish just as the total budget expires. Do not start
     // the newly proposed tools after the deadline.
     if (deadline !== undefined && Date.now() >= deadline) return stopForDeadline();
-
-    workingMessages.push({
-      role: 'assistant',
-      content: response.content,
-      tool_calls: response.tool_calls,
-      reasoning_content: response.reasoning_content,
-    });
 
     let halted = false;
 
@@ -567,15 +600,9 @@ export async function runAgentLoop(options: {
       output: tr.output,
     }));
 
-    // Sprint 1.3: pre-emit a system-role hint summarising any tool
-    // failures so the LLM cannot fall back on "udało się"-style
-    // confabulation when the result message it just received is
-    // semantically `{ error: ... }` / `{ ok: false }` / `{ blocked: true }`.
-    // The hint is PUSHED BEFORE the tool messages below so the model
-    // sees explicit "do not claim success" framing alongside the raw
-    // outputs in its next turn. Belt-and-suspenders with the prompt
-    // rule in TOOL_DISCIPLINE_PREAMBLE; both target the same failure
-    // mode (rationalising 403/permission-denied as success).
+    // Keep the failure warning ahead of the whole call/result group.
+    // Inserting even a system hint between a call and its results breaks
+    // the provider's pairing contract and prevents a denial reaching it.
     const errorSummary = buildToolErrorSummary(toolResults);
     if (errorSummary !== undefined) {
       workingMessages.push({
@@ -586,6 +613,13 @@ export async function runAgentLoop(options: {
           `Do not rationalise the denial by inventing config flags, env vars, or runtime modes that don't exist.`,
       });
     }
+
+    workingMessages.push({
+      role: 'assistant',
+      content: response.content,
+      tool_calls: response.tool_calls,
+      reasoning_content: response.reasoning_content,
+    });
 
     for (const toolResult of toolResults) {
       if (toolResult.error) {

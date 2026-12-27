@@ -75,6 +75,11 @@ export function providerToLlmClient(
                 }
               : undefined,
             finishReason: response.finishReason,
+            ...(typeof response.effectiveContextWindow === 'number' &&
+            Number.isSafeInteger(response.effectiveContextWindow) &&
+            response.effectiveContextWindow > 0
+              ? { effectiveContextWindow: Math.trunc(response.effectiveContextWindow) }
+              : {}),
           };
         },
         {

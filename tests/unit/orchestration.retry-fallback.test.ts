@@ -12,7 +12,9 @@ class FailingSharedProvider implements LLMProvider {
   }
 
   async generate() {
-    throw new AppError('PROVIDER_TIMEOUT', 'timeout', 504);
+    throw new AppError('PROVIDER_TIMEOUT', 'SYNTHETIC_TRACE_SECRET', 504, {
+      nested: 'SYNTHETIC_TRACE_CAUSE',
+    });
   }
 }
 
@@ -46,5 +48,16 @@ describe('OrchestrationService retry/fallback', () => {
     const result = await svc.generate({ input: 'hello', provider: 'auto' });
     expect(result.providerUsed).toBe('local-fallback');
     expect(result.output).toContain('fallback');
+    expect(result.trace?.attempts).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          ok: false,
+          errorCode: 'PROVIDER_TIMEOUT',
+          errorMessage: 'The provider request timed out.',
+        }),
+      ]),
+    );
+    expect(JSON.stringify(result.trace)).not.toContain('SYNTHETIC_TRACE_SECRET');
+    expect(JSON.stringify(result.trace)).not.toContain('SYNTHETIC_TRACE_CAUSE');
   });
 });

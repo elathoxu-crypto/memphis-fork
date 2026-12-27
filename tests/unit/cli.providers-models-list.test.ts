@@ -26,6 +26,43 @@ describe('CLI providers/models list', () => {
     },
   );
 
+  it('reports the configured Ollama budget narrowed by real tags/show metadata', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url) => {
+      const address = String(url);
+      if (address.endsWith('/api/tags'))
+        return Response.json({
+          models: [
+            { name: 'tiny:latest', details: { context_length: 3072 } },
+            { name: 'older:latest' },
+            { name: 'unknown:latest' },
+          ],
+        });
+      if (address.endsWith('/api/show')) {
+        return fetchMock.mock.calls.filter(([url]) => String(url).endsWith('/api/show')).length ===
+          1
+          ? Response.json({
+              model_info: { 'general.architecture': 'qwen2', 'qwen2.context_length': 32768 },
+            })
+          : Response.json({ model_info: {} });
+      }
+      throw new Error('unexpected request');
+    });
+    try {
+      const models = await listModelsWithCapabilities({ OLLAMA_NUM_CTX: '4096' });
+      expect(
+        models
+          .filter((entry) => entry.provider === 'ollama')
+          .map((entry) => [entry.model, entry.capabilities.context_window]),
+      ).toEqual([
+        ['tiny:latest', 3072],
+        ['older:latest', 4096],
+        ['unknown:latest', null],
+      ]);
+    } finally {
+      fetchMock.mockRestore();
+    }
+  });
+
   it('prints configured providers as JSON', async () => {
     const out = await runCli(['providers', 'list', '--json'], {
       env: {
@@ -91,7 +128,7 @@ describe('CLI providers/models list', () => {
         capabilities: {
           supports_streaming: boolean;
           supports_vision: boolean;
-          context_window: number;
+          context_window: number | null;
         };
       }>;
     };
@@ -115,7 +152,8 @@ describe('CLI providers/models list', () => {
       expect(typeof model.model).toBe('string');
       expect(typeof model.capabilities.supports_streaming).toBe('boolean');
       expect(typeof model.capabilities.supports_vision).toBe('boolean');
-      expect(typeof model.capabilities.context_window).toBe('number');
+      if (model.provider === 'ollama') expect(model.capabilities.context_window).toBeNull();
+      else expect(typeof model.capabilities.context_window).toBe('number');
     }
     expect(data.models).toEqual(
       expect.arrayContaining([

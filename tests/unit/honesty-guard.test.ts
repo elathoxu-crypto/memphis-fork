@@ -98,10 +98,7 @@ describe('sprint 1.3 — honesty guard injection', () => {
 
   it('injects system message after { blocked: true }', async () => {
     const toolCall: ChatToolCall = { id: 'call-3', name: 'memphis_fs_write', arguments: {} };
-    const llm = makeLlm([
-      { content: '', tool_calls: [toolCall] },
-      { content: 'Refused.' },
-    ]);
+    const llm = makeLlm([{ content: '', tool_calls: [toolCall] }, { content: 'Refused.' }]);
     const toolExecutor = makeExecutor({
       memphis_fs_write: () => JSON.stringify({ blocked: true, tool: 'memphis_fs_write' }),
     });
@@ -120,10 +117,7 @@ describe('sprint 1.3 — honesty guard injection', () => {
 
   it('does NOT inject system message when tool returns success', async () => {
     const toolCall: ChatToolCall = { id: 'call-4', name: 'memphis_journal', arguments: {} };
-    const llm = makeLlm([
-      { content: '', tool_calls: [toolCall] },
-      { content: 'Saved.' },
-    ]);
+    const llm = makeLlm([{ content: '', tool_calls: [toolCall] }, { content: 'Saved.' }]);
     const toolExecutor = makeExecutor({
       memphis_journal: () => JSON.stringify({ ok: true, index: 42 }),
     });
@@ -142,10 +136,7 @@ describe('sprint 1.3 — honesty guard injection', () => {
   it('summarises multiple tool errors in a single system message', async () => {
     const tc1: ChatToolCall = { id: 'c1', name: 'memphis_exec', arguments: {} };
     const tc2: ChatToolCall = { id: 'c2', name: 'memphis_git', arguments: {} };
-    const llm = makeLlm([
-      { content: '', tool_calls: [tc1, tc2] },
-      { content: 'Both failed.' },
-    ]);
+    const llm = makeLlm([{ content: '', tool_calls: [tc1, tc2] }, { content: 'Both failed.' }]);
     const toolExecutor = makeExecutor({
       memphis_exec: () => JSON.stringify({ error: 'PERMISSION_DENIED' }),
       memphis_git: () => JSON.stringify({ ok: false, reason: 'detached HEAD' }),
@@ -165,14 +156,19 @@ describe('sprint 1.3 — honesty guard injection', () => {
     expect(content).toContain('memphis_git');
     expect(content).toContain('PERMISSION_DENIED');
     expect(content).toContain('detached HEAD');
+
+    // The warning must never split the assistant call from its ordered results.
+    const warning = result.messages.indexOf(systemMessages[0]);
+    expect(result.messages.slice(warning + 1, warning + 4)).toMatchObject([
+      { role: 'assistant', tool_calls: [tc1, tc2] },
+      { role: 'tool', tool_call_id: 'c1' },
+      { role: 'tool', tool_call_id: 'c2' },
+    ]);
   });
 
   it('system message lands BEFORE the tool messages in the stream', async () => {
     const toolCall: ChatToolCall = { id: 'c1', name: 'memphis_exec', arguments: {} };
-    const llm = makeLlm([
-      { content: '', tool_calls: [toolCall] },
-      { content: 'failed.' },
-    ]);
+    const llm = makeLlm([{ content: '', tool_calls: [toolCall] }, { content: 'failed.' }]);
     const toolExecutor = makeExecutor({
       memphis_exec: () => JSON.stringify({ error: 'denied' }),
     });

@@ -34,6 +34,12 @@
     "tests/helpers/secret-cli-process.mts",
     ".probe/probe-audit.mts",
     ".probe/probe-manifest.mts",
-    "analytics/.venv/**"
+    "analytics/.venv/**",
+    "scripts/recovery-format.d.mts",
+    "scripts/recovery-archive.d.mts",
+    "scripts/recovery-retention.d.mts",
+    "scripts/recovery-network.d.mts",
+    "scripts/recovery-auth.d.mts",
+    "scripts/recovery-lock.d.mts"
   ]
 }

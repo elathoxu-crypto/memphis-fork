@@ -188,7 +188,7 @@ export const DEVELOPMENT_TOOLS: Record<string, ToolMeta> = {
     tier: 2,
     capabilities: ['execute', 'write', 'network'],
     description:
-      'Run Memphis deploy, health, and rollback workflows with snapshots and post-checks',
+      'Plan deploy and check health; mutating deployment and rollback are disabled without transactional recovery',
     inputSchema: z
       .object({
         action: z.enum(['run', 'health', 'rollback']).optional(),
@@ -204,7 +204,7 @@ export const DEVELOPMENT_TOOLS: Record<string, ToolMeta> = {
       })
       .strict(),
     helpText:
-      'Three-mode deploy orchestrator. `action: run` snapshots state, builds, deploys (per profile), then runs the health probe + post-checks; rolls back automatically on failure. `action: health` runs the health probe alone (e.g. against an external service). `action: rollback` reverts to a prior snapshot (`rollbackIndex` selects which; default = most recent). Profiles: `local-service` (systemd unit), `build-only` (no deploy), `custom` (operator-supplied build/deploy commands). `dryRun` simulates without touching anything.',
+      'Deploy orchestration: mutating run (including build-only) and rollback are disabled until transactional rollback is available. Use action: health for diagnostics or dryRun for a read-only plan; no deployment or rollback occurs. Profiles: local-service, build-only, custom.',
     cliFlags: [
       {
         name: '--action',

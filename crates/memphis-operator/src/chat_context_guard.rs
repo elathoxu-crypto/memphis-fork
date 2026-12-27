@@ -17,7 +17,7 @@
 
 use std::collections::HashSet;
 
-use crate::provider::ChatMessage;
+use crate::provider::{ChatMessage, ChatToolDefinition};
 
 /// Share of the context window we are willing to fill. Provider framing,
 /// tool schemas, and the response consume the rest outside this message list.
@@ -56,6 +56,10 @@ pub(crate) struct ContextWindowGuardInput<'a> {
     pub(crate) declared_context_window: Option<u64>,
     /// Context window the account granted, when stricter than the model's.
     pub(crate) account_context_window: Option<u64>,
+    /// Estimated serialized tool schemas accompanying the message list.
+    pub(crate) tool_schema_tokens: u64,
+    /// Explicit generation reservation (the ratio is a second framing margin).
+    pub(crate) reserved_output_tokens: u64,
 }
 
 /// Trim the conversation so the prompt fits the effective context window.
@@ -75,7 +79,9 @@ pub(crate) fn enforce_context_window_before_provider(
             fits: true,
         };
     };
-    let target = (((window as f64) * TARGET_WINDOW_RATIO).floor() as u64).max(MIN_TARGET_TOKENS).min(window);
+    let input_budget = (((window as f64) * TARGET_WINDOW_RATIO).floor() as u64)
+        .max(MIN_TARGET_TOKENS).min(window.saturating_sub(input.reserved_output_tokens));
+    let target = input_budget.saturating_sub(input.tool_schema_tokens);
 
     let mut messages = input.messages.to_vec();
     let mut trimmed_messages = 0usize;
@@ -126,7 +132,7 @@ pub(crate) fn enforce_context_window_before_provider(
         truncated_messages += 1;
     }
 
-    let fits = estimate_prompt_tokens(input.system_prompt, &messages) <= target;
+    let fits = input.tool_schema_tokens <= input_budget && estimate_prompt_tokens(input.system_prompt, &messages) <= target;
     ContextWindowGuardResult {
         messages,
         trimmed_messages,
@@ -137,7 +143,7 @@ pub(crate) fn enforce_context_window_before_provider(
 
 /// The account may only narrow the window; widening it would let a prompt
 /// past a limit the upstream API still enforces.
-fn resolve_context_window(declared: Option<u64>, account: Option<u64>) -> Option<u64> {
+pub(crate) fn resolve_context_window(declared: Option<u64>, account: Option<u64>) -> Option<u64> {
     let declared = declared.filter(|value| *value > 0);
     let account = account.filter(|value| *value > 0);
     match (declared, account) {
@@ -176,20 +182,53 @@ fn serialize_message(message: &ChatMessage) -> String {
         ChatMessage::Assistant {
             content,
             tool_calls,
-            ..
+            reasoning_content,
         } => {
-            if tool_calls.is_empty() {
-                content.clone()
-            } else {
-                let calls = serde_json::to_string(tool_calls).unwrap_or_default();
-                format!("{content}\n{calls}")
-            }
+            let calls = if tool_calls.is_empty() { String::new() } else { serde_json::to_string(tool_calls).unwrap_or_default() };
+            format!("{content}\n{calls}\n{}", reasoning_content.as_deref().unwrap_or_default())
         }
         ChatMessage::Tool {
             tool_call_id,
             content,
         } => format!("{tool_call_id}\n{content}"),
     }
+}
+
+/// Estimate the serialized schema load separately from conversation history.
+pub(crate) fn estimate_tool_schema_tokens(tools: &[ChatToolDefinition]) -> u64 {
+    estimate_text_tokens(&serde_json::to_string(tools).unwrap_or_default())
+}
+
+fn estimate_text_tokens(text: &str) -> u64 {
+    (text.chars().count() as u64).div_ceil(ESTIMATED_CHARS_PER_TOKEN)
+}
+
+/// Local count-only attribution for the actual projected request; never store
+/// prompt text, tool arguments, hashes, or user content in telemetry.
+pub(crate) fn context_segment_counts(system_prompt: Option<&str>, messages: &[ChatMessage], schema_tokens: u64) -> Vec<(&'static str, serde_json::Value)> {
+    let latest_user_index = messages.iter().rposition(|message| matches!(message, ChatMessage::User { .. }));
+    let (mut history, mut latest_user, mut tool_results, mut tool_calls, mut reasoning) = (0u64, 0u64, 0u64, 0u64, 0u64);
+    for (index, message) in messages.iter().enumerate() {
+        match message {
+            ChatMessage::User { content } if Some(index) == latest_user_index => latest_user += estimate_text_tokens(content),
+            ChatMessage::Tool { tool_call_id, content } => tool_results += estimate_text_tokens(tool_call_id) + estimate_text_tokens(content),
+            ChatMessage::Assistant { content, tool_calls: calls, reasoning_content } => {
+                history += estimate_text_tokens(content);
+                if !calls.is_empty() { tool_calls += estimate_text_tokens(&serde_json::to_string(calls).unwrap_or_default()); }
+                if let Some(reason) = reasoning_content { reasoning += estimate_text_tokens(reason); }
+            }
+            _ => history += estimate_text_tokens(message.content()),
+        }
+    }
+    vec![
+        ("system_prompt_estimated_tokens", serde_json::json!(system_prompt.map_or(0, estimate_text_tokens))),
+        ("history_estimated_tokens", serde_json::json!(history)),
+        ("latest_user_estimated_tokens", serde_json::json!(latest_user)),
+        ("tool_results_estimated_tokens", serde_json::json!(tool_results)),
+        ("tool_calls_estimated_tokens", serde_json::json!(tool_calls)),
+        ("reasoning_context_estimated_tokens", serde_json::json!(reasoning)),
+        ("tool_schemas_estimated_tokens", serde_json::json!(schema_tokens)),
+    ]
 }
 
 fn is_system(message: &ChatMessage) -> bool {
@@ -291,10 +330,39 @@ mod tests {
             messages: &messages,
             declared_context_window: Some(100_000),
             account_context_window: None,
+            tool_schema_tokens: 0, reserved_output_tokens: 0,
         });
         assert_eq!(result.messages.len(), 2);
         assert_eq!(result.trimmed_messages, 0);
         assert_eq!(result.truncated_messages, 0);
+    }
+
+    #[test]
+    fn schema_and_output_reservations_cannot_exceed_account_window() {
+        let messages = vec![user("latest request")];
+        let result = enforce_context_window_before_provider(ContextWindowGuardInput {
+            system_prompt: Some("system"), messages: &messages,
+            declared_context_window: Some(100_000), account_context_window: Some(1_000),
+            tool_schema_tokens: 800, reserved_output_tokens: 250,
+        });
+        assert!(!result.fits, "large schemas and generation reserve cannot be ignored");
+        assert_eq!(result.messages[0].content(), "latest request");
+    }
+
+    #[test]
+    fn counts_opaque_reasoning_and_reports_counts_without_content() {
+        let messages = vec![user("synthetic user"), ChatMessage::Assistant {
+            content: "synthetic answer".into(), tool_calls: vec![], reasoning_content: Some("x".repeat(3_000)),
+        }];
+        let counts = context_segment_counts(Some("synthetic system"), &messages, 200);
+        let raw = serde_json::to_string(&counts).unwrap();
+        assert!(!raw.contains("synthetic"));
+        assert!(counts.contains(&("reasoning_context_estimated_tokens", json!(1_000))));
+        let guard = enforce_context_window_before_provider(ContextWindowGuardInput {
+            system_prompt: None, messages: &messages, declared_context_window: Some(1_000), account_context_window: None,
+            tool_schema_tokens: 0, reserved_output_tokens: 0,
+        });
+        assert!(!guard.fits);
     }
 
     #[test]
@@ -305,6 +373,7 @@ mod tests {
             messages: &messages,
             declared_context_window: None,
             account_context_window: None,
+            tool_schema_tokens: 0, reserved_output_tokens: 0,
         });
         assert_eq!(result.messages.len(), 2);
         assert_eq!(result.trimmed_messages, 0);
@@ -322,6 +391,7 @@ mod tests {
             messages: &messages,
             declared_context_window: Some(1_000),
             account_context_window: None,
+            tool_schema_tokens: 0, reserved_output_tokens: 0,
         });
         assert!(result.trimmed_messages > 0, "expected trimming");
         assert!(result.messages.len() < messages.len());
@@ -353,6 +423,7 @@ mod tests {
             messages: &messages,
             declared_context_window: Some(1_000),
             account_context_window: None,
+            tool_schema_tokens: 0, reserved_output_tokens: 0,
         });
         assert_eq!(result.messages.len(), 2);
         assert_eq!(result.messages[0].content(), system.as_str());
@@ -363,6 +434,9 @@ mod tests {
 
     #[test]
     fn account_window_narrows_the_declared_window() {
+        assert_eq!(resolve_context_window(Some(100_000), Some(80_000)), Some(80_000));
+        assert_eq!(resolve_context_window(Some(100_000), Some(150_000)), Some(100_000));
+        assert_eq!(resolve_context_window(Some(100_000), Some(0)), Some(100_000));
         let messages: Vec<ChatMessage> = (0..6)
             .map(|index| user(&format!("{index}{}", "x".repeat(1_000))))
             .collect();
@@ -371,6 +445,7 @@ mod tests {
             messages: &messages,
             declared_context_window: Some(1_000_000),
             account_context_window: None,
+            tool_schema_tokens: 0, reserved_output_tokens: 0,
         });
         assert_eq!(declared_only.messages.len(), messages.len());
         assert_eq!(declared_only.trimmed_messages, 0);
@@ -380,6 +455,7 @@ mod tests {
             messages: &messages,
             declared_context_window: Some(1_000_000),
             account_context_window: Some(1_000),
+            tool_schema_tokens: 0, reserved_output_tokens: 0,
         });
         assert!(
             account_limited.messages.len() < messages.len(),
@@ -399,6 +475,7 @@ mod tests {
             messages: &messages,
             declared_context_window: Some(1_050_000),
             account_context_window: Some(258_400),
+            tool_schema_tokens: 0, reserved_output_tokens: 0,
         });
 
         assert_eq!(result.trimmed_messages, 1);
@@ -415,6 +492,7 @@ mod tests {
             messages: &messages,
             declared_context_window: Some(1_000),
             account_context_window: None,
+            tool_schema_tokens: 0, reserved_output_tokens: 0,
         });
         assert_eq!(result.messages.len(), 1);
         assert_eq!(result.truncated_messages, 0);
@@ -434,6 +512,7 @@ mod tests {
         ];
         let result = enforce_context_window_before_provider(ContextWindowGuardInput {
             system_prompt: None, messages: &messages, declared_context_window: Some(1_000), account_context_window: None,
+            tool_schema_tokens: 0, reserved_output_tokens: 0,
         });
         assert!(result.fits);
         assert_eq!(result.messages[0].content(), "build the report");
@@ -452,6 +531,7 @@ mod tests {
         }, ChatMessage::Tool { tool_call_id: "active".into(), content: "done".into() }];
         let result = enforce_context_window_before_provider(ContextWindowGuardInput {
             system_prompt: None, messages: &messages, declared_context_window: Some(1_000), account_context_window: None,
+            tool_schema_tokens: 0, reserved_output_tokens: 0,
         });
         assert!(!result.fits);
         assert_eq!(result.messages.len(), 3);
@@ -481,6 +561,7 @@ mod tests {
             messages: &messages,
             declared_context_window: Some(2_000),
             account_context_window: None,
+            tool_schema_tokens: 0, reserved_output_tokens: 0,
         });
         assert_eq!(result.trimmed_messages, 1);
         assert_eq!(

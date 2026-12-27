@@ -212,6 +212,9 @@ export function parseCommand(argv: string[]): CliArgs {
     botToken: readFlagValue(flags, '--bot-token'),
     allowedUserIds: readFlagValue(flags, '--allowed-user-ids'),
     pepperRestore: readFlagValue(flags, '--pepper-restore'),
+    archive: readFlagValue(flags, '--archive'),
+    credentialPackage:
+      readFlagValue(flags, '--credential-package') ?? readFlagValue(flags, '--credentials'),
     level: readFlagValue(flags, '--level'),
     fromIndex: readNumberFlag(flags, '--from-index'),
   };

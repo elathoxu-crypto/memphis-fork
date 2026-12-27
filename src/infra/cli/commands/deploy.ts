@@ -17,6 +17,8 @@ function printDeployUsage(json: boolean): void {
     {
       usage:
         'memphis deploy run|health|rollback [--profile local-service|build-only|custom] [--build-command <cmd>] [--deploy-command <cmd>] [--health-url <url>] [--test-suite ts|rust|lint|typecheck|all] [--latest <n>] [--deep] [--dry-run] [--json]',
+      safety:
+        'Mutating deploy and rollback are disabled until transactional rollback is available; health and dry-run remain available.',
     },
     json,
   );
@@ -54,6 +56,7 @@ function describeStep(
 
 function printDeployHuman(result: DeployResult): void {
   console.log(`action: ${result.action}`);
+  if (result.dryRun) console.log('mode: dry-run (no execution)');
   console.log(`status: ${result.success ? 'success' : 'failed'}`);
   console.log(`profile: ${result.profile}`);
   console.log(`runtime root: ${result.plan.runtimeRoot}`);
@@ -86,6 +89,9 @@ function printDeployHuman(result: DeployResult): void {
     console.log(
       `rollback: ${result.rollback.success ? 'success' : 'failed'}${result.rollback.serviceRestarted ? ' (service restarted)' : ''}`,
     );
+  }
+  if (result.dryRun && result.plan.executionBlockedReason) {
+    console.log(`execution blocked: ${result.plan.executionBlockedReason}`);
   }
   if (result.error) {
     console.log(`error: ${result.error}`);

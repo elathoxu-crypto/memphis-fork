@@ -19,8 +19,10 @@ import {
 import { envSchema } from '../../src/infra/config/schema.js';
 import type { ChatToolDefinition } from '../../src/providers/index.js';
 import { createProvider } from '../../src/providers/index.js';
+import { resolveModelCapabilitySnapshot } from '../../src/providers/model-capabilities.js';
 import { OpenAICodexProvider } from '../../src/providers/openai-codex/adapter.js';
 import {
+  codexLocalFallbackReason,
   listAccountModelSlugs,
   readAccountContextWindow,
   readAccountModelCatalog,
@@ -175,6 +177,51 @@ describe('the Codex account model catalog', () => {
     expect(listAccountModelSlugs(rawEnv)).toEqual(['gpt-6.1-sol', 'gpt-6-astra']);
   });
 
+  it('never widens an account grant or treats malformed metadata as the API ceiling', () => {
+    const root = mkdtempSync(join(tmpdir(), 'memphis-codex-invalid-grant-'));
+    roots.push(root);
+    const rawEnv = writeCatalog(root, [
+      { slug: 'gpt-6-luna', context_window: 100000, effective_context_window_percent: 125 },
+      { slug: 'gpt-6.1-sol', context_window: 100000, effective_context_window_percent: 0 },
+      { slug: 'gpt-5.6-sol', context_window: 100000, effective_context_window_percent: '95' },
+      { slug: 'negative-share', context_window: 100000, effective_context_window_percent: -1 },
+      { slug: 'null-share', context_window: 100000, effective_context_window_percent: null },
+      { slug: 'old-catalog', context_window: 100000 },
+      { slug: 'invalid-pool', context_window: 100000.5 },
+    ]);
+    expect(readAccountContextWindow(rawEnv, 'gpt-6-luna-low')).toBe(100000);
+    expect(resolveModelCapabilitySnapshot('openai', 'gpt-6-luna-low', rawEnv)).toMatchObject({
+      contextWindowTokens: 100000,
+    });
+    expect(readAccountContextWindow(rawEnv, 'gpt-6.1-sol-max')).toBeUndefined();
+    expect(resolveModelCapabilitySnapshot('openai', 'gpt-6.1-sol-max', rawEnv)).toBeUndefined();
+    expect(resolveModelCapabilitySnapshot('openai', 'gpt-5.6-sol', rawEnv)).toBeUndefined();
+    expect(readAccountContextWindow(rawEnv, 'negative-share')).toBeUndefined();
+    expect(readAccountContextWindow(rawEnv, 'null-share')).toBeUndefined();
+    expect(readAccountContextWindow(rawEnv, 'old-catalog')).toBe(100000);
+    expect(readAccountContextWindow(rawEnv, 'invalid-pool')).toBeUndefined();
+  });
+
+  it('does not silently use the desktop originator cache as a different account grant', () => {
+    const root = mkdtempSync(join(tmpdir(), 'memphis-codex-other-originator-'));
+    roots.push(root);
+    const codexHome = join(root, 'codex-home');
+    mkdirSync(codexHome, { recursive: true });
+    writeFileSync(
+      join(codexHome, 'models_cache.codex_work_desktop.json'),
+      JSON.stringify({
+        identity: 'other-synthetic-originator',
+        models: [{ slug: 'gpt-6-luna', context_window: 100000 }],
+      }),
+    );
+    const rawEnv = { HOME: root, CODEX_HOME: codexHome };
+    expect(readAccountModelCatalog(rawEnv)).toBeUndefined();
+    expect(readAccountContextWindow(rawEnv, 'gpt-6-luna-low')).toBeUndefined();
+    expect(resolveModelCapabilitySnapshot('openai', 'gpt-6-luna-low', rawEnv)).toMatchObject({
+      contextWindowTokens: 1_050_000,
+    });
+  });
+
   it('leaves the window unknown when the catalog does not exist', () => {
     const root = mkdtempSync(join(tmpdir(), 'memphis-codex-nocatalog-'));
     roots.push(root);
@@ -327,6 +374,50 @@ describe('OpenAI through Codex app-server', () => {
     await expectStopped(fixture.root);
   });
 
+  it('maps the GPT-6 Luna Low preset to the account model and low effort', async () => {
+    const fixture = createFixture();
+    const codexHome = fixture.rawEnv.CODEX_HOME!;
+    mkdirSync(codexHome, { recursive: true });
+    writeFileSync(
+      join(codexHome, 'models_cache.json'),
+      JSON.stringify({
+        models: [
+          { slug: 'gpt-6-luna', context_window: 100000, effective_context_window_percent: 95 },
+        ],
+      }),
+      { mode: 0o600 },
+    );
+    const provider = new OpenAICodexProvider({ model: 'gpt-6-luna-low', rawEnv: fixture.rawEnv });
+    expect(provider.defaultModel()).toBe('gpt-6-luna-low');
+    expect(await provider.listModels()).toContain('gpt-6-luna-low');
+    expect(resolveCodexModel(' GPT-6-Luna Low ')).toEqual({ model: 'gpt-6-luna', effort: 'low' });
+    expect(resolveCodexModel('GPT-6-LUNA')).toEqual({ model: 'gpt-6-luna' });
+    expect(provider.accountContextWindow()).toBe(95000);
+    expect(
+      resolveModelCapabilitySnapshot('openai', 'gpt-6-luna-low', fixture.rawEnv),
+    ).toMatchObject({
+      contextWindowTokens: 95000,
+    });
+
+    const response = await provider.chat([{ role: 'user', content: 'fixture question' }]);
+    expect(response).toMatchObject({
+      provider: 'openai',
+      model: 'gpt-6-luna',
+      content: 'fixture answer',
+    });
+    const requests = fixture.requests();
+    expect(requests.find((message) => message.method === 'thread/start')?.params).toMatchObject({
+      model: 'gpt-6-luna',
+      modelProvider: 'openai',
+      allowProviderModelFallback: false,
+    });
+    expect(requests.find((message) => message.method === 'turn/start')?.params).toMatchObject({
+      model: 'gpt-6-luna',
+      effort: 'low',
+    });
+    await expectStopped(fixture.root);
+  });
+
   it('reports exhausted workspace credits instead of a generic turn failure', async () => {
     const fixture = createFixture('no-credits');
     const failure = await runCodexChat(
@@ -338,6 +429,7 @@ describe('OpenAI through Codex app-server', () => {
     expect((failure as Error).message).toMatch(/credit/i);
     // The public diagnosis must name the cause, not send the operator to logs.
     expect((failure as { code?: string }).code).toBe('CODEX_NO_CREDITS');
+    expect(codexLocalFallbackReason(failure)).toBe('account-credits-exhausted');
     await expectStopped(fixture.root);
   });
 
@@ -350,6 +442,58 @@ describe('OpenAI through Codex app-server', () => {
 
     expect((failure as { code?: string }).code).toBe('CODEX_NO_CREDITS');
     expect((failure as Error).message).not.toContain('partial');
+    expect(codexLocalFallbackReason(failure)).toBeUndefined();
+    await expectStopped(fixture.root);
+  });
+
+  it('classifies explicitly exhausted credits before thread/turn start', async () => {
+    const fixture = createFixture('preflight-no-credits');
+    const failure = await runCodexChat(
+      { messages: [{ role: 'user', content: 'ping' }], timeoutMs: 3000 },
+      { rawEnv: fixture.rawEnv },
+    ).catch((error: unknown) => error);
+    expect(failure).toMatchObject({
+      code: 'CODEX_NO_CREDITS_PREFLIGHT',
+      safeForLocalFallback: true,
+    });
+    expect(codexLocalFallbackReason(failure)).toBe('account-credits-exhausted');
+    expect(fixture.requests().some((request) => request.method === 'turn/start')).toBe(false);
+    await expectStopped(fixture.root);
+  });
+
+  it.each(['connection-unavailable', 'stream-connection-unavailable'])(
+    'classifies structured pre-result %s, without exposing error text',
+    async (scenario) => {
+      const fixture = createFixture(scenario);
+      const failure = await runCodexChat(
+        { messages: [{ role: 'user', content: 'ping' }], timeoutMs: 3000 },
+        { rawEnv: fixture.rawEnv },
+      ).catch((error: unknown) => error);
+      expect(failure).toMatchObject({
+        code: 'CODEX_NETWORK_UNAVAILABLE_BEFORE_RESULT',
+        safeForLocalFallback: true,
+      });
+      expect(codexLocalFallbackReason(failure)).toBe('transport-unavailable');
+      expect((failure as Error).message).not.toContain(secretSentinel);
+      await expectStopped(fixture.root);
+    },
+  );
+
+  it.each([
+    'disconnected',
+    'http-forbidden',
+    'partial-connection',
+    'usage-then-connection',
+    'hidden-item-connection',
+    'tool-then-connection',
+  ])('does not authorize local replay after ambiguous or denied %s', async (scenario) => {
+    const fixture = createFixture(scenario);
+    const failure = await runCodexChat(
+      { messages: [{ role: 'user', content: 'ping' }], tools: [tool], timeoutMs: 3000 },
+      { rawEnv: fixture.rawEnv },
+    ).catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(Error);
+    expect(codexLocalFallbackReason(failure)).toBeUndefined();
     await expectStopped(fixture.root);
   });
 

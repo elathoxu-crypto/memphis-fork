@@ -4,7 +4,7 @@ import { join } from 'node:path';
 
 import { describe, expect, it, vi } from 'vitest';
 
-import { runCli } from '../helpers/cli.js';
+import { runCli, runCliResult } from '../helpers/cli.js';
 
 vi.mock('../../src/infra/auth/operator-gate.js', () => ({
   isOperatorConfigured: vi.fn(() => true),
@@ -46,9 +46,26 @@ describe('CLI backup', () => {
 
     writeFileSync(join(chainsDir, 'chain.txt'), 'modified', 'utf8');
 
-    await runCli(['backup', '--restore', createOut.id, '--yes', '--json'], { env });
-    const restored = readFileSync(join(chainsDir, 'chain.txt'), 'utf8');
-    expect(restored).toBe('v1');
+    const refused = await runCliResult(['backup', '--restore', createOut.id, '--yes', '--json'], {
+      env,
+    });
+    expect(refused.status).not.toBe(0);
+    expect(readFileSync(join(chainsDir, 'chain.txt'), 'utf8')).toBe('modified');
+
+    const recovery = join(homeDir, 'isolated-recovery');
+    const restored = JSON.parse(
+      await runCli(['backup', 'restore', createOut.id, '--into', recovery, '--yes', '--json'], {
+        env,
+      }),
+    );
+    expect(restored).toMatchObject({
+      ok: true,
+      isolated: true,
+      restoredPath: join(recovery, 'data'),
+      preRestoreBackup: null,
+    });
+    expect(readFileSync(join(restored.restoredPath, 'chains', 'chain.txt'), 'utf8')).toBe('v1');
+    expect(readFileSync(join(chainsDir, 'chain.txt'), 'utf8')).toBe('modified');
 
     for (let index = 0; index < 3; index += 1) {
       await runCli(['backup', '--json'], { env });

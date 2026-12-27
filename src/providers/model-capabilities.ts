@@ -1,4 +1,5 @@
-import { readAccountContextWindow, resolveCodexModel } from './openai-codex/client.js';
+import { resolveOllamaContextLimit } from './ollama-context.js';
+import { readAccountModelCatalog, resolveCodexModel } from './openai-codex/client.js';
 
 export type ModelCapabilitySnapshot = {
   contextWindowTokens: number;
@@ -38,7 +39,13 @@ function openAiCompatibleCapabilities(model: string): ModelCapabilitySnapshot {
   };
 }
 
-function ollamaCapabilities(model: string): ModelCapabilitySnapshot {
+function ollamaCapabilities(
+  model: string,
+  rawEnv: NodeJS.ProcessEnv,
+  installedModelContext?: number,
+): ModelCapabilitySnapshot | undefined {
+  const contextWindowTokens = resolveOllamaContextLimit(rawEnv, installedModelContext);
+  if (contextWindowTokens === undefined) return undefined;
   const normalized = model.toLowerCase();
   const supportsVision =
     normalized.includes('llava') ||
@@ -46,7 +53,7 @@ function ollamaCapabilities(model: string): ModelCapabilitySnapshot {
     normalized.includes('moondream');
 
   return {
-    contextWindowTokens: 8192,
+    contextWindowTokens,
     supportsStreaming: true,
     supportsVision,
     source: 'heuristic',
@@ -183,14 +190,16 @@ const CODEX_FAMILY_CONTEXT_WINDOW = 1_050_000;
  * catalog exists it is authoritative and covers models released after this
  * code was written.
  */
-const CODEX_FAMILY_MODELS = new Set(['gpt-6-astra', 'gpt-5.6-sol', 'gpt-6.1-sol']);
+// Luna's API ceiling is documented at https://developers.openai.com/api/docs/models/gpt-6-luna.
+const CODEX_FAMILY_MODELS = new Set(['gpt-6-astra', 'gpt-5.6-sol', 'gpt-6.1-sol', 'gpt-6-luna']);
 
 function openAiCodexCapabilities(
   model: string,
   rawEnv: NodeJS.ProcessEnv,
 ): ModelCapabilitySnapshot | undefined {
   const resolved = resolveCodexModel(model).model;
-  const account = readAccountContextWindow(rawEnv, resolved);
+  const accountModel = readAccountModelCatalog(rawEnv)?.find((entry) => entry.slug === resolved);
+  const account = accountModel?.accountContextWindow;
   if (account !== undefined) {
     // The catalog names the models this workspace may use and the window
     // each one was granted. Reading it here means the FIRST request of a
@@ -207,7 +216,9 @@ function openAiCodexCapabilities(
   // No catalog on this machine: fall back to the documented ceiling for the
   // codex families Memphis ships presets for. An unknown model id gets no
   // capability at all, which leaves trimming to the server-reported value.
-  if (!CODEX_FAMILY_MODELS.has(resolved)) {
+  // A malformed grant for a known catalog entry must not silently become
+  // the (usually larger) API ceiling.
+  if (accountModel !== undefined || !CODEX_FAMILY_MODELS.has(resolved)) {
     return undefined;
   }
   return {
@@ -222,6 +233,7 @@ export function resolveModelCapabilitySnapshot(
   provider: string,
   model: string,
   rawEnv: NodeJS.ProcessEnv = process.env,
+  installedOllamaModelContext?: number,
 ): ModelCapabilitySnapshot | undefined {
   if (!provider.trim() || !model.trim()) return undefined;
 
@@ -238,7 +250,7 @@ export function resolveModelCapabilitySnapshot(
         source: 'heuristic',
       };
     case 'ollama':
-      return ollamaCapabilities(model);
+      return ollamaCapabilities(model, rawEnv, installedOllamaModelContext);
     case 'minimax':
       return minimaxCapabilities(model);
     case 'deepseek':

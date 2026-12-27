@@ -18,7 +18,7 @@ import { createBackup, restoreBackup } from '../../src/infra/cli/commands/backup
 // isolated cross-device drill the checkout is bind-mounted from disk and
 // /tmp is tmpfs, just like the operator's affected host.
 it.skipIf(statSync(process.cwd()).dev === statSync(tmpdir()).dev)(
-  'refuses a cross-device restore before changing existing data or making pre-restore snapshots',
+  'refuses destructive existing-target restore even across filesystems',
   async () => {
     const root = mkdtempSync(join(process.cwd(), '.restore-device-fixture-'));
     try {
@@ -38,7 +38,7 @@ it.skipIf(statSync(process.cwd()).dev === statSync(tmpdir()).dev)(
           confirm: true,
           showProgress: false,
         }),
-      ).rejects.toThrow('Restore refused before changing data');
+      ).rejects.toThrow('In-place restore is disabled');
       expect(readFileSync(join(root, 'current.txt'), 'utf8')).toBe('current user data');
       expect(readdirSync(join(root, 'backups')).sort()).toEqual(backupsBefore);
       expect(existsSync(join(root, 'current.txt'))).toBe(true);

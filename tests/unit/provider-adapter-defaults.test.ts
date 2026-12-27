@@ -34,6 +34,21 @@ describe('providerToLlmClient', () => {
     expect(options.maxTokens).toBeUndefined();
   });
 
+  it('propagates only valid observed account context metadata', async () => {
+    const chat = vi
+      .fn()
+      .mockResolvedValueOnce({ content: 'hi', effectiveContextWindow: 258400 })
+      .mockResolvedValueOnce({ content: 'hi', effectiveContextWindow: Number.NaN })
+      .mockResolvedValueOnce({ content: 'hi', effectiveContextWindow: 0.5 })
+      .mockResolvedValueOnce({ content: 'hi' });
+    const llm = providerToLlmClient({ chat } as never);
+    const input = { system: 'system', messages: [{ role: 'user' as const, content: 'ping' }] };
+    expect((await llm.complete(input)).effectiveContextWindow).toBe(258400);
+    expect((await llm.complete(input)).effectiveContextWindow).toBeUndefined();
+    expect((await llm.complete(input)).effectiveContextWindow).toBeUndefined();
+    expect((await llm.complete(input)).effectiveContextWindow).toBeUndefined();
+  });
+
   it('keeps MiniMax reasoning state opaque while forwarding it to the agent loop', async () => {
     const chat = vi.fn(async () => ({
       content: '',

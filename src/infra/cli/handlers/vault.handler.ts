@@ -14,6 +14,7 @@ import { createInterface } from 'node:readline/promises';
 import type { CommandHandler } from './command-handler.js';
 import { MEMPHIS_VAULT_PEPPER } from '../../../config/env-registry.js';
 import { getDataDir } from '../../../config/paths.js';
+import { CliVaultReinitRefusedError } from '../../../core/errors.js';
 import {
   recoverOperatorPassphrase,
   requireOperatorAuth,
@@ -155,21 +156,7 @@ async function handleVaultInit(context: CliContext): Promise<boolean> {
         existing_entry_count: existingEntries.length,
       },
     });
-    throw new Error(
-      `vault init: refusing to re-initialize — ${existingEntries.length} encrypted ` +
-        `entries already exist at ${resolveVaultPath('vault-entries.json', rawEnv)}. ` +
-        `Silent re-init would regenerate the master-key envelope and leave every ` +
-        `existing entry undecryptable (this is the root cause of the 2026-05-11 ` +
-        `pepper desync incident).\n\n` +
-        `Choose one:\n` +
-        `  1. Back up ~/.memphis/ then run \`memphis vault reset --confirm\` ` +
-        `(moves state + entries into a timestamped backup dir) and re-run \`vault init\`.\n` +
-        `  2. Pass --force-reinit (or set MEMPHIS_VAULT_FORCE_REINIT=1) to wipe ` +
-        `the existing master key WITHOUT moving the entries aside. Use ONLY if you ` +
-        `intend to lose access to the current entries and have backed them up off-host.\n` +
-        `  3. If you meant to add a secret instead of initialize the vault: ` +
-        `\`memphis vault add <key>\`.`,
-    );
+    throw new CliVaultReinitRefusedError(existingEntries.length);
   }
 
   const anyFlagProvided = Boolean(passphrase || recoveryQuestion || recoveryAnswer);

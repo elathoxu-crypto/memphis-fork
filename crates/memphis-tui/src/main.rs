@@ -291,6 +291,10 @@ struct RunCommandLine {
 }
 
 fn main() -> ExitCode {
+    if env::var("MEMPHIS_CODE_CUTOVER_MODE").is_ok_and(|value| !value.trim().is_empty()) {
+        eprintln!("Code-only cutover: use the dedicated native conversation binary, not the general TUI.");
+        return ExitCode::from(75);
+    }
     let args = match CliArgs::from_env() {
         Ok(args) => args,
         Err(message) if message.is_empty() => return ExitCode::SUCCESS,
@@ -300,6 +304,10 @@ fn main() -> ExitCode {
         }
     };
 
+    if let Err(error)=memphis_operator::verify_writer_admission(&memphis_operator::OperatorConfig::from_env(),"native-tui") {
+        eprintln!("{error}");
+        return ExitCode::from(75);
+    }
     let config = TuiConfig::from_env();
     let mut client = MemphisClient::new();
     let mut app = AppState::new(config.clone());

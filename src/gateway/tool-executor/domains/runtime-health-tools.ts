@@ -111,8 +111,7 @@ export function createRuntimeHealthTools(rawEnv?: NodeJS.ProcessEnv): RuntimeToo
     }),
     buildTool({
       name: 'memphis_credential_probe',
-      description:
-        'Probe the configured provider credential locally without any network request',
+      description: 'Probe the configured provider credential locally without any network request',
       inputSchema: {
         type: 'object',
         properties: {
@@ -126,7 +125,11 @@ export function createRuntimeHealthTools(rawEnv?: NodeJS.ProcessEnv): RuntimeToo
         return { provider: requiredString(args, 'provider') };
       },
       async execute(input, context) {
-        return probeCredential(input.provider, {}, context.rawEnv ?? rawEnv);
+        return probeCredential(
+          input.provider,
+          { signal: context.abortSignal },
+          context.rawEnv ?? rawEnv,
+        );
       },
     }),
     buildTool({
@@ -146,7 +149,11 @@ export function createRuntimeHealthTools(rawEnv?: NodeJS.ProcessEnv): RuntimeToo
         return { provider: requiredString(args, 'provider') };
       },
       async execute(input, context) {
-        return probeProvider(input.provider, {}, context.rawEnv ?? rawEnv);
+        return probeProvider(
+          input.provider,
+          { signal: context.abortSignal },
+          context.rawEnv ?? rawEnv,
+        );
       },
     }),
   ];

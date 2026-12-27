@@ -153,6 +153,9 @@ export type CliArgs = {
   timezone?: string;
   // Backup restore
   pepperRestore?: string;
+  // S4 recovery set: standard archive pairing and protected credential package
+  archive?: string;
+  credentialPackage?: string;
   // Consent mark (N11) — `consent` is shared with the trajectory export
   // flag above (both accept level strings), so only `level` + `fromIndex`
   // are new here.

@@ -43,6 +43,12 @@ pub enum OperatorError {
     },
     #[error("provider stream timeout: timed out reading response")]
     ProviderStreamTimeout,
+    #[error("provider network unavailable before request submission")]
+    ProviderNetworkUnavailableBeforeRequest,
+    #[error("provider network unavailable before any provider result")]
+    ProviderNetworkUnavailableBeforeResult,
+    #[error("provider credits unavailable before request submission")]
+    ProviderNoCreditsBeforeRequest,
     #[error("{message}")]
     ProviderHttp { status: u16, message: String },
     #[error("{message}")]

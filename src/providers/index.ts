@@ -15,6 +15,11 @@ import { createContextualLogger } from '../infra/logging/contextual.js';
 import { sanitizeForJsonRequest } from '../infra/security/sanitizers.js';
 import { withVaultSecret, VaultSecretUnavailableError } from '../security/vault-boundary.js';
 import { AnthropicProvider } from './anthropic/adapter.js';
+import {
+  cancelResponseBody,
+  ProbeResponseLimitError,
+  readBoundedProbeBody,
+} from './bounded-probe-response.js';
 import { GlmProvider } from './glm/adapter.js';
 import {
   DEFAULT_MINIMAX_MODEL,
@@ -27,6 +32,12 @@ import {
   type MinimaxReasoningEffort,
 } from './minimax/config.js';
 import { resolveModelCapabilitySnapshot } from './model-capabilities.js';
+import {
+  configuredOllamaNumPredict,
+  isLoopbackOllamaUrl,
+  ollamaModelContext,
+  resolveOllamaRequestContext,
+} from './ollama-context.js';
 import { OpenAICodexProvider } from './openai-codex/adapter.js';
 import { ProviderHttpError } from './request-error.js';
 
@@ -130,6 +141,8 @@ export interface ChatResponse {
 export interface ChatOptions {
   signal?: AbortSignal;
   rejectRedirects?: boolean;
+  /** Internal MiniMax diagnostic only; normal generation limits are unchanged. */
+  diagnosticResponseLimit?: true;
   model?: string;
   temperature?: number;
   maxTokens?: number;
@@ -175,6 +188,7 @@ function readOllamaEnvNumber(rawEnv: NodeJS.ProcessEnv, key: string): number | u
 export function resolveOllamaOptions(
   opts: ChatOptions | undefined,
   rawEnv: NodeJS.ProcessEnv = process.env,
+  installedModelContext?: number,
 ): {
   temperature: number;
   num_predict: number;
@@ -187,16 +201,23 @@ export function resolveOllamaOptions(
   const envTopP = readOllamaEnvNumber(rawEnv, 'OLLAMA_TOP_P');
   const envTopK = readOllamaEnvNumber(rawEnv, 'OLLAMA_TOP_K');
   const envRepeatPenalty = readOllamaEnvNumber(rawEnv, 'OLLAMA_REPEAT_PENALTY');
-  const envNumCtx = readOllamaEnvNumber(rawEnv, 'OLLAMA_NUM_CTX');
-  const envNumPredict = readOllamaEnvNumber(rawEnv, 'OLLAMA_NUM_PREDICT_OFFLINE');
+  const context = resolveOllamaRequestContext(rawEnv, opts?.numCtx, installedModelContext);
+  const envNumPredict = configuredOllamaNumPredict(rawEnv);
+  const requestedOutput =
+    opts?.maxTokens !== undefined && Number.isSafeInteger(opts.maxTokens) && opts.maxTokens > 0
+      ? opts.maxTokens
+      : (envNumPredict ?? 4096);
 
   return {
     temperature: opts?.temperature ?? envTemp ?? 0.2,
-    num_predict: opts?.maxTokens ?? envNumPredict ?? 4096,
+    num_predict: Math.max(
+      1,
+      Math.min(requestedOutput, envNumPredict ?? 4096, Math.floor(context / 2)),
+    ),
     top_p: opts?.topP ?? envTopP ?? 0.85,
     top_k: opts?.topK ?? envTopK,
     repeat_penalty: opts?.repeatPenalty ?? envRepeatPenalty ?? 1.15,
-    num_ctx: opts?.numCtx ?? envNumCtx ?? 8192,
+    num_ctx: context,
   };
 }
 
@@ -205,10 +226,14 @@ export class OllamaProvider implements Provider {
   private baseUrl: string;
   private model: string;
   private rawEnv: NodeJS.ProcessEnv;
+  private modelContexts = new Map<string, number>();
 
   constructor(opts?: { url?: string; model?: string; rawEnv?: NodeJS.ProcessEnv }) {
     this.rawEnv = opts?.rawEnv ?? process.env;
-    this.baseUrl = opts?.url || this.rawEnv.OLLAMA_URL || 'http://127.0.0.1:11434';
+    this.baseUrl = (opts?.url || this.rawEnv.OLLAMA_URL || 'http://127.0.0.1:11434').replace(
+      /\/+$/,
+      '',
+    );
     this.model = opts?.model || this.rawEnv.OLLAMA_MODEL || 'qwen2.5-coder:3b';
   }
 
@@ -216,11 +241,26 @@ export class OllamaProvider implements Provider {
     return true;
   }
 
+  isLocalEndpoint(): boolean {
+    return isLoopbackOllamaUrl(this.baseUrl);
+  }
+
   async isAvailable(): Promise<boolean> {
     try {
-      const r = await fetch(`${this.baseUrl}/api/tags`, { signal: AbortSignal.timeout(3000) });
+      const r = await fetch(`${this.baseUrl}/api/tags`, {
+        signal: AbortSignal.timeout(3000),
+        redirect: 'error',
+      });
+      if (r.ok) {
+        try {
+          this.recordModelContexts(await r.json());
+        } catch {
+          this.modelContexts.clear();
+        }
+      } else this.modelContexts.clear();
       return r.ok;
     } catch {
+      this.modelContexts.clear();
       // Intentional silent catch — health probe is best-effort and runs
       // on every provider-resolution call. Logging here would spam the
       // operator's logs every time Ollama is offline (the common case).
@@ -230,16 +270,36 @@ export class OllamaProvider implements Provider {
 
   async listModels(): Promise<string[]> {
     try {
-      const r = await fetch(`${this.baseUrl}/api/tags`);
+      const r = await fetch(`${this.baseUrl}/api/tags`, {
+        signal: AbortSignal.timeout(3000),
+        redirect: 'error',
+      });
+      if (!r.ok) {
+        this.modelContexts.clear();
+        return [];
+      }
       const d = (await r.json()) as { models?: Array<{ name: string }> };
+      this.recordModelContexts(d);
       return d.models?.map((m) => m.name) || [];
     } catch (e) {
+      this.modelContexts.clear();
       const cause = e instanceof Error ? e : new Error(String(e));
       log.warn(
         { provider: 'ollama', baseUrl: this.baseUrl, cause: cause.message },
         'ollama listModels failed; returning empty list',
       );
       return [];
+    }
+  }
+
+  private recordModelContexts(payload: unknown): void {
+    this.modelContexts.clear();
+    const models = (payload as { models?: unknown } | undefined)?.models;
+    if (!Array.isArray(models)) return;
+    for (const model of models) {
+      const name = typeof model?.name === 'string' ? model.name : undefined;
+      const context = ollamaModelContext(model);
+      if (name && context !== undefined) this.modelContexts.set(name, context);
     }
   }
 
@@ -275,7 +335,10 @@ export class OllamaProvider implements Provider {
       },
     }));
 
-    const ollamaOptions = resolveOllamaOptions(opts, this.rawEnv);
+    const modelContext =
+      this.modelContexts.get(model) ??
+      (!model.includes(':') ? this.modelContexts.get(`${model}:latest`) : undefined);
+    const ollamaOptions = resolveOllamaOptions(opts, this.rawEnv, modelContext);
     // Drop undefineds so we don't send noise keys to Ollama.
     const optionsBody: Record<string, number> = {};
     for (const [k, v] of Object.entries(ollamaOptions)) {
@@ -305,6 +368,7 @@ export class OllamaProvider implements Provider {
     const timeoutMs = readOllamaEnvNumber(this.rawEnv, 'OLLAMA_REQUEST_TIMEOUT_MS') ?? 300_000;
     const r = await fetch(`${this.baseUrl}/api/chat`, {
       method: 'POST',
+      redirect: 'error',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(timeoutMs),
@@ -435,11 +499,7 @@ export function resolveMinimaxM31GenerationConfig(
   // request than the one that was asked for. The ceiling is the model's
   // own: M4 refuses more than 262 144 output tokens, so asking for
   // 524 288 there is a mistake worth reporting, not a number to send.
-  if (
-    !Number.isSafeInteger(requestedTokens) ||
-    requestedTokens < 1 ||
-    requestedTokens > ceiling
-  ) {
+  if (!Number.isSafeInteger(requestedTokens) || requestedTokens < 1 || requestedTokens > ceiling) {
     throw new AppError(
       'VALIDATION_ERROR',
       `${model} maxTokens must be an integer from 1 to ${ceiling}`,
@@ -677,6 +737,9 @@ export class MinimaxProvider implements Provider {
     const { MINIMAX_REQUEST_TIMEOUT_MS } = await import('../config/env-registry.js');
     const timeoutMs = MINIMAX_REQUEST_TIMEOUT_MS.read(this.rawEnv);
 
+    const requestSignal = opts?.signal
+      ? AbortSignal.any([opts.signal, AbortSignal.timeout(timeoutMs)])
+      : AbortSignal.timeout(timeoutMs);
     let r: Response;
     try {
       r = await fetch(endpoint, {
@@ -686,9 +749,7 @@ export class MinimaxProvider implements Provider {
           Authorization: `Bearer ${this.apiKey}`,
         },
         body: JSON.stringify(body),
-        signal: opts?.signal
-          ? AbortSignal.any([opts.signal, AbortSignal.timeout(timeoutMs)])
-          : AbortSignal.timeout(timeoutMs),
+        signal: requestSignal,
         redirect: opts?.rejectRedirects ? 'error' : 'follow',
       });
     } catch (err) {
@@ -703,10 +764,15 @@ export class MinimaxProvider implements Provider {
     }
 
     if (!r.ok) {
-      await r.body?.cancel();
+      if (opts?.diagnosticResponseLimit) cancelResponseBody(r.body);
+      else await r.body?.cancel();
       throw new ProviderHttpError(r.status);
     }
-    const data = (await r.json()) as {
+    const data = (
+      opts?.diagnosticResponseLimit
+        ? JSON.parse(await readBoundedProbeBody(r, requestSignal))
+        : await r.json()
+    ) as {
       model?: string;
       choices?: Array<{
         message: {
@@ -728,9 +794,18 @@ export class MinimaxProvider implements Provider {
       };
     };
 
+    if (
+      opts?.diagnosticResponseLimit &&
+      (!data || typeof data !== 'object' || Array.isArray(data))
+    ) {
+      throw new ProbeResponseLimitError();
+    }
     const msg = data.choices?.[0]?.message;
     const finishReason = data.choices?.[0]?.finish_reason;
-    const structuredToolCalls: ChatToolCall[] | undefined = msg?.tool_calls?.map((tc) => {
+    // A generation diagnostic does not use unsolicited tool calls. Do not
+    // route their untrusted arguments through normal tool-call/log parsing.
+    const structured = opts?.diagnosticResponseLimit ? undefined : msg?.tool_calls;
+    const structuredToolCalls: ChatToolCall[] | undefined = structured?.map((tc) => {
       let args: Record<string, unknown> = {};
       if (typeof tc.function.arguments === 'string') {
         try {
@@ -768,7 +843,9 @@ export class MinimaxProvider implements Provider {
     // other call. Only triggered when the structured channel is empty —
     // a model that uses the proper API isn't affected.
     const inlineParse =
-      msg?.content && (!structuredToolCalls || structuredToolCalls.length === 0)
+      !opts?.diagnosticResponseLimit &&
+      msg?.content &&
+      (!structuredToolCalls || structuredToolCalls.length === 0)
         ? parseMiniMaxInlineToolCalls(msg.content)
         : { calls: [] as ChatToolCall[], cleaned: msg?.content ?? '' };
     const toolCalls = structuredToolCalls?.length
@@ -1081,7 +1158,9 @@ export function resolveProviderVaultKey(
   } catch (error) {
     // Missing entries are a normal unconfigured state; decryption/integrity
     // failures surface a fixed classification without the secret.
-    if (!(error instanceof VaultSecretUnavailableError && error.errorCode === 'VAULT_ENTRY_NOT_FOUND')) {
+    if (!(
+      error instanceof VaultSecretUnavailableError && error.errorCode === 'VAULT_ENTRY_NOT_FOUND'
+    )) {
       log.warn(
         { vaultKey: vaultRef, reason: 'vault_read_failed' },
         'provider vault key lookup did not return plaintext',
@@ -1141,10 +1220,7 @@ export type ProviderKeyResolution =
   | {
       source: 'none';
       reason:
-        | 'vault_not_configured'
-        | 'vault_not_found'
-        | 'vault_error'
-        | 'plaintext_not_configured';
+        'vault_not_configured' | 'vault_not_found' | 'vault_error' | 'plaintext_not_configured';
     }
   | { source: 'conflict'; vaultError: string; plaintextKey: string };
 
@@ -1178,8 +1254,7 @@ export function resolveProviderKeyResult(
       return { source: 'vault', key };
     } catch (error) {
       const missing =
-        error instanceof VaultSecretUnavailableError &&
-        error.errorCode === 'VAULT_ENTRY_NOT_FOUND';
+        error instanceof VaultSecretUnavailableError && error.errorCode === 'VAULT_ENTRY_NOT_FOUND';
       // Vault ref set but entry missing — check for plaintext conflict
       const plaintextValue = rawEnv[PLAINTEXT_KEY_MAP[provider]];
       if (plaintextValue?.trim()) {

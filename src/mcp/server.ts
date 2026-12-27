@@ -312,14 +312,14 @@ function redactForStorage(
 }
 
 const approvalBindingKey = randomBytes(32);
-type CallerExtra = { sessionId?: string; authInfo?: { clientId: string } };
+type CallerExtra = { sessionId?: string; authInfo?: { clientId: string }; signal?: AbortSignal };
 
 function withScopedApprovalGate<T extends Record<string, unknown>>(
   serverSession: string,
   toolName: string,
   policy: ToolPolicy,
   approvals: SqliteToolCallApprovalRepository,
-  handler: (args: T) => Promise<ToolResult>,
+  handler: (args: T, extra?: CallerExtra) => Promise<ToolResult>,
   redactFields: readonly string[] = [],
 ): (args: T, extra?: CallerExtra) => Promise<ToolResult> {
   return async (args: T, extra?: CallerExtra) => {
@@ -327,7 +327,7 @@ function withScopedApprovalGate<T extends Record<string, unknown>>(
     const sessionId = extra?.sessionId ?? serverSession;
     const callerId = JSON.stringify(['mcp', subject, sessionId]);
     const execute = () =>
-      withOperatorContext({ surface: 'mcp', subject, sessionId }, () => handler(args));
+      withOperatorContext({ surface: 'mcp', subject, sessionId }, () => handler(args, extra));
     if (policy === 'deny') {
       const denial = buildToolDenial({
         error: `tool '${toolName}' is denied by operator policy`,
@@ -351,8 +351,7 @@ function withScopedApprovalGate<T extends Record<string, unknown>>(
       .update(stableStringify(operationArgs))
       .digest('hex');
     const approvalRequestId = (args as Record<string, unknown>).approval_request_id as
-      | string
-      | undefined;
+      string | undefined;
 
     // If caller provides an approval_request_id, check if it's approved
     if (approvalRequestId) {
@@ -424,7 +423,7 @@ export function createMemphisMcpServer(
     toolName: string,
     policy: ToolPolicy,
     approvals: SqliteToolCallApprovalRepository,
-    handler: (args: T) => Promise<ToolResult>,
+    handler: (args: T, extra?: CallerExtra) => Promise<ToolResult>,
     redactFields: readonly string[] = [],
   ) => withScopedApprovalGate(serverSession, toolName, policy, approvals, handler, redactFields);
 
@@ -950,8 +949,12 @@ export function createMemphisMcpServer(
         'memphis_credential_probe',
         credentialProbePolicy,
         approvals,
-        async (args) => {
-          const result = await probeCredential(requiredStringArg(args, 'provider'), {}, rawEnv);
+        async (args, extra) => {
+          const result = await probeCredential(
+            requiredStringArg(args, 'provider'),
+            { signal: extra?.signal },
+            rawEnv,
+          );
           return {
             content: [{ type: 'text' as const, text: JSON.stringify(result) }],
             structuredContent: toJsonRecord(result),
@@ -977,8 +980,12 @@ export function createMemphisMcpServer(
         'memphis_provider_probe',
         providerProbePolicy,
         approvals,
-        async (args) => {
-          const result = await probeProvider(requiredStringArg(args, 'provider'), {}, rawEnv);
+        async (args, extra) => {
+          const result = await probeProvider(
+            requiredStringArg(args, 'provider'),
+            { signal: extra?.signal },
+            rawEnv,
+          );
           return {
             content: [{ type: 'text' as const, text: JSON.stringify(result) }],
             structuredContent: toJsonRecord(result),
@@ -1401,20 +1408,26 @@ export function createMemphisMcpServer(
     server.registerTool(
       'memphis_self_modify',
       {
-        description: 'Submit a code-change request for local operator review; do not send a password',
+        description:
+          'Submit a code-change request for local operator review; do not send a password',
         inputSchema: registryMcpInputSchema('memphis_self_modify'),
       },
       withApprovalGate('memphis_self_modify', selfModifyPolicy, approvals, async (args) => {
-        const request = evolveDeps.sessionRepo.requestStore().create(
-          resolveInstallRoot({ rawEnv }), {
+        const request = evolveDeps.sessionRepo
+          .requestStore()
+          .create(resolveInstallRoot({ rawEnv }), {
             intent: requiredStringArg(args, 'intent'),
             files: requiredStringArrayArg(args, 'files'),
             changes: requiredStringRecordArg(args, 'changes'),
             plan_id: optionalStringArg(args, 'plan_id'),
             step_idx: optionalNonnegativeIntegerArg(args, 'step_idx'),
           });
-        const result = { status: 'operator-review-required', requestId: request.id, digest: request.digest,
-          action: `Run memphis evolve prepare ${request.id} in a local terminal.` };
+        const result = {
+          status: 'operator-review-required',
+          requestId: request.id,
+          digest: request.digest,
+          action: `Run memphis evolve prepare ${request.id} in a local terminal.`,
+        };
         return {
           content: [{ type: 'text' as const, text: JSON.stringify(result) }],
           structuredContent: toJsonRecord(result),

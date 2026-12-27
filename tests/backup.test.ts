@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
@@ -52,26 +52,36 @@ describe('backup full workflow', () => {
 
     const restored = await restoreBackup({
       file: created.file,
-      memphisRoot,
+      into: join(root, 'recovery'),
       backupRoot,
       confirm: true,
     });
     expect(restored.ok).toBe(true);
-    const restoredChain = readFileSync(join(memphisRoot, 'chains', 'chain.txt'), 'utf8');
+    const restoredChain = readFileSync(join(restored.restoredPath, 'chains', 'chain.txt'), 'utf8');
+    expect(readFileSync(join(memphisRoot, 'chains', 'chain.txt'), 'utf8')).toBe('corrupted');
     expect(restoredChain).toBe('v1');
 
     await createBackup({ memphisRoot, backupRoot, tag: 'daily' });
     await createBackup({ memphisRoot, backupRoot, tag: 'daily' });
+    await createBackup({ memphisRoot, backupRoot, tag: 'daily' });
 
+    // A successfully drilled CLI archive now carries verification evidence, so
+    // retention keeps the newest verified archive of each class (the single
+    // pre-update archive survives); older daily archives beyond `keep` are
+    // still ordinary cleanup candidates.
     const dryRun = await cleanBackups({ memphisRoot, backupRoot, keep: 2, dryRun: true });
     expect(dryRun.removed.length).toBe(0);
     expect(dryRun.wouldRemove.length).toBeGreaterThan(0);
+    expect(dryRun.protected).toContain(created.file);
+    expect(dryRun.wouldRemove).not.toContain(created.file);
 
     const cleaned = await cleanBackups({ memphisRoot, backupRoot, keep: 2, dryRun: false });
     expect(cleaned.removed.length).toBeGreaterThan(0);
+    expect(existsSync(join(backupRoot, created.file))).toBe(true);
 
     const afterClean = await listBackups({ memphisRoot, backupRoot });
-    expect(afterClean.backups.length).toBeLessThanOrEqual(2);
+    expect(afterClean.backups.length).toBeLessThanOrEqual(3);
+    expect(afterClean.backups.some((backup) => backup.file === created.file)).toBe(true);
   }, 40000);
 
   it('rejects backups that contain unsafe archive entry paths', async () => {
@@ -101,7 +111,7 @@ describe('backup full workflow', () => {
     expect(verified.valid).toBe(false);
 
     await expect(
-      restoreBackup({ file: archiveName, memphisRoot, backupRoot, confirm: true }),
+      restoreBackup({ file: archiveName, into: join(root, 'recovery'), backupRoot, confirm: true }),
     ).rejects.toThrow(/Checksum verification failed/);
   });
 
