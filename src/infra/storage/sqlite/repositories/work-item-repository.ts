@@ -130,47 +130,55 @@ export class SqliteWorkItemRepository {
     nowMs?: number;
   }): WorkItemRecord | null {
     const nowMs = input.nowMs ?? Date.now();
-    const nowIso = new Date(nowMs).toISOString();
+    // BEGIN IMMEDIATE takes the write lock before the requeue SELECT, so the
+    // whole requeue → select → claim sequence is one atomic step even when
+    // several worker processes share the database file. The claim itself is a
+    // compare-and-set (`status='pending'`) and only counts when one row
+    // changed; a lost race returns null instead of a phantom lease.
+    const claim = this.db.transaction(() => {
+      const nowIso = new Date(nowMs).toISOString();
 
-    this.db
-      .prepare(
-        `UPDATE work_items
-         SET status = 'pending', lease_session_id = NULL, lease_expires_at_ms = NULL, heartbeat_at_ms = NULL, updated_at = ?
-         WHERE status = 'leased' AND lease_expires_at_ms IS NOT NULL AND lease_expires_at_ms < ?`,
-      )
-      .run(nowIso, nowMs);
+      this.db
+        .prepare(
+          `UPDATE work_items
+           SET status = 'pending', lease_session_id = NULL, lease_expires_at_ms = NULL, heartbeat_at_ms = NULL, updated_at = ?
+           WHERE status = 'leased' AND lease_expires_at_ms IS NOT NULL AND lease_expires_at_ms < ?`,
+        )
+        .run(nowIso, nowMs);
 
-    const rows = this.db
-      .prepare(
-        `SELECT work_id, type, actor_id, conversation_id, capability_scope_json, payload_json, status,
-                lease_session_id, lease_expires_at_ms, heartbeat_at_ms, attempts, result_json, created_at, updated_at
-         FROM work_items
-         WHERE status = 'pending'
-         ORDER BY created_at ASC, work_id ASC`,
-      )
-      .all() as WorkItemRow[];
+      const rows = this.db
+        .prepare(
+          `SELECT work_id, type, actor_id, conversation_id, capability_scope_json, payload_json, status,
+                  lease_session_id, lease_expires_at_ms, heartbeat_at_ms, attempts, result_json, created_at, updated_at
+           FROM work_items
+           WHERE status = 'pending'
+           ORDER BY created_at ASC, work_id ASC`,
+        )
+        .all() as WorkItemRow[];
 
-    const candidate = rows
-      .map(mapRow)
-      .find((row) =>
-        row.capabilityScope.every((capability) => input.capabilityScope.includes(capability)),
-      );
-    if (!candidate) return null;
+      const candidate = rows
+        .map(mapRow)
+        .find((row) =>
+          row.capabilityScope.every((capability) => input.capabilityScope.includes(capability)),
+        );
+      if (!candidate) return null;
 
-    this.db
-      .prepare(
-        `UPDATE work_items
-         SET status = 'leased',
-             lease_session_id = ?,
-             lease_expires_at_ms = ?,
-             heartbeat_at_ms = ?,
-             attempts = attempts + 1,
-             updated_at = ?
-         WHERE work_id = ?`,
-      )
-      .run(input.workerSessionId, input.leaseExpiresAtMs, nowMs, nowIso, candidate.workId);
-
-    return this.getById(candidate.workId);
+      const updated = this.db
+        .prepare(
+          `UPDATE work_items
+           SET status = 'leased',
+               lease_session_id = ?,
+               lease_expires_at_ms = ?,
+               heartbeat_at_ms = ?,
+               attempts = attempts + 1,
+               updated_at = ?
+           WHERE work_id = ? AND status = 'pending'`,
+        )
+        .run(input.workerSessionId, input.leaseExpiresAtMs, nowMs, nowIso, candidate.workId);
+      if (updated.changes !== 1) return null;
+      return this.getById(candidate.workId);
+    });
+    return claim.immediate();
   }
 
   public acknowledgeLease(
@@ -180,14 +188,16 @@ export class SqliteWorkItemRepository {
   ): WorkItemRecord | null {
     const nowMs = Date.now();
     const nowIso = new Date(nowMs).toISOString();
-    this.db
+    const updated = this.db
       .prepare(
         `UPDATE work_items
          SET lease_expires_at_ms = ?, heartbeat_at_ms = ?, updated_at = ?
          WHERE work_id = ? AND status = 'leased' AND lease_session_id = ?`,
       )
       .run(leaseExpiresAtMs, nowMs, nowIso, workId, workerSessionId);
-    return this.getById(workId);
+    // A stale owner (lease expired and re-claimed by someone else) matched
+    // nothing: return null instead of the new owner's row.
+    return updated.changes === 1 ? this.getById(workId) : null;
   }
 
   public heartbeat(
@@ -197,14 +207,14 @@ export class SqliteWorkItemRepository {
   ): WorkItemRecord | null {
     const nowMs = Date.now();
     const nowIso = new Date(nowMs).toISOString();
-    this.db
+    const updated = this.db
       .prepare(
         `UPDATE work_items
          SET heartbeat_at_ms = ?, lease_expires_at_ms = ?, updated_at = ?
          WHERE work_id = ? AND status = 'leased' AND lease_session_id = ?`,
       )
       .run(nowMs, leaseExpiresAtMs, nowIso, workId, workerSessionId);
-    return this.getById(workId);
+    return updated.changes === 1 ? this.getById(workId) : null;
   }
 
   public complete(input: {
@@ -214,12 +224,12 @@ export class SqliteWorkItemRepository {
     result?: Record<string, unknown>;
   }): WorkItemRecord | null {
     const nowIso = new Date().toISOString();
-    this.db
+    const updated = this.db
       .prepare(
         `UPDATE work_items
          SET status = ?, result_json = ?, lease_session_id = NULL, lease_expires_at_ms = NULL,
              heartbeat_at_ms = NULL, updated_at = ?
-         WHERE work_id = ? AND lease_session_id = ?`,
+         WHERE work_id = ? AND status = 'leased' AND lease_session_id = ?`,
       )
       .run(
         input.status,
@@ -228,7 +238,9 @@ export class SqliteWorkItemRepository {
         input.workId,
         input.workerSessionId,
       );
-    return this.getById(input.workId);
+    // Only the current lease owner may settle a work item. An expired or
+    // stolen lease matches zero rows and reports null.
+    return updated.changes === 1 ? this.getById(input.workId) : null;
   }
 
   public snapshot(nowMs = Date.now()): {

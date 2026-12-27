@@ -1,5 +1,6 @@
-import { test, vi } from 'vitest';
 import assert from 'node:assert/strict';
+
+import { test, vi } from 'vitest';
 
 import type { TokenUsage } from '../../src/core/types.js';
 import {
