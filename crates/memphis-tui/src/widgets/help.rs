@@ -31,9 +31,12 @@ impl HelpOverlay {
     pub fn area(parent: Rect) -> Rect {
         let max_w = parent.width.min(PANEL_MAX_WIDTH);
         let w = (parent.width as f32 * 0.70) as u16;
-        let width = w.clamp(40, max_w);
+        let width = w.max(40).min(max_w);
         let wanted = keymap_lines().len() as u16 + 2; // + the border
-        let height = wanted.min(parent.height.saturating_sub(2)).max(6);
+        let height = wanted
+            .min(parent.height.saturating_sub(2))
+            .max(6)
+            .min(parent.height);
         Rect {
             x: parent.x + (parent.width.saturating_sub(width)) / 2,
             y: parent.y + (parent.height.saturating_sub(height)) / 2,
@@ -73,6 +76,14 @@ fn keymap_lines() -> Vec<Line<'static>> {
     vec![
         Line::from(Span::styled("Memphis TUI — keymap", bold_cyan)),
         Line::from(""),
+        Line::from(Span::styled("  modes", dim)),
+        kv("F2", "toggle mouse capture (scroll ↔ selection)"),
+        kv("F3", "cycle reasoning effort (MiniMax Flash, /effort)"),
+        kv("F4", "toggle CPU, RAM and disk usage"),
+        kv("F6", "expand or collapse recent tool calls"),
+        kv("? / F1", "toggle this help"),
+        kv("Esc / q", "close help"),
+        Line::from(""),
         Line::from(Span::styled("  scroll", dim)),
         kv("PageUp/PgDn", "scroll page"),
         kv("Ctrl+U/D", "half-page up / down"),
@@ -98,12 +109,6 @@ fn keymap_lines() -> Vec<Line<'static>> {
         kv("Ctrl+Y", "copy the last answer (OSC 52)"),
         kv("F5 / Ctrl+R", "refresh"),
         Line::from(""),
-        Line::from(Span::styled("  modes", dim)),
-        kv("F2", "toggle mouse capture (scroll ↔ selection)"),
-        kv("F3", "cycle reasoning effort (MiniMax Flash, /effort)"),
-        kv("? / F1", "toggle this help"),
-        kv("Esc / q", "close help"),
-        Line::from(""),
         Line::from(vec![
             Span::raw("  "),
             Span::styled("Tip: when you scroll up, auto-stick disengages. ", plain),
@@ -112,9 +117,9 @@ fn keymap_lines() -> Vec<Line<'static>> {
         ]),
         Line::from(vec![
             Span::raw("  "),
-            Span::styled("Mouse capture is ON by default. ", plain),
+            Span::styled("Click F4 System with mouse capture on. ", plain),
             Span::styled("F2", key),
-            Span::styled(" releases it for text selection.", plain),
+            Span::styled(" toggles it.", plain),
         ]),
     ]
 }
@@ -215,6 +220,8 @@ mod tests {
             "Ctrl+F",
             "Ctrl+Y",
             "F3",
+            "F4",
+            "F6",
             "F5",
             "Alt+Enter",
             "Ctrl+A",
@@ -267,6 +274,15 @@ mod tests {
                 line.width(),
                 line.to_string(),
             );
+        }
+    }
+
+    #[test]
+    fn tiny_help_stays_inside_the_terminal() {
+        for (w, h) in [(0, 0), (12, 3), (38, 7), (80, 24)] {
+            let frame = Rect::new(0, 0, w, h);
+            let area = HelpOverlay::area(frame);
+            assert!(area.right() <= w && area.bottom() <= h);
         }
     }
 

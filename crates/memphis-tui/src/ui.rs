@@ -3,11 +3,14 @@ use std::io;
 use chrono::Local;
 use ratatui::{
     backend::CrosstermBackend,
-    layout::{Constraint, Direction, Layout},
+    layout::{Constraint, Direction, Layout, Rect},
+    style::{Color, Modifier, Style},
+    widgets::Paragraph,
     Frame, Terminal,
 };
 
 use crate::app::{AppState, StatusBarContext};
+use crate::resources::{Monitor, Resources};
 use crate::widgets::{
     prompt_layout, HelpOverlay, NotificationBanner, OutputBody, PromptState, PromptWidget,
     ScrollState, SearchBar, StatusBar, ToolActivityStrip, MAX_PROMPT_ROWS,
@@ -26,6 +29,8 @@ const SPINNER_INTERVAL: std::time::Duration = std::time::Duration::from_millis(2
 
 pub struct UiRenderer {
     terminal: Terminal<CrosstermBackend<io::Stdout>>,
+    monitor: Monitor,
+    system_button: Rect,
     scroll_state: ScrollState,
     /// Scroll offset + caret position of the input line.
     prompt_state: PromptState,
@@ -40,6 +45,8 @@ impl UiRenderer {
         let terminal = Terminal::new(backend)?;
         Ok(Self {
             terminal,
+            monitor: Monitor::default(),
+            system_button: Rect::default(),
             scroll_state: ScrollState::new(),
             prompt_state: PromptState::default(),
             busy_frame: 0,
@@ -60,7 +67,10 @@ impl UiRenderer {
         let prompt_state = &mut self.prompt_state;
         let busy_frame = self.busy_frame;
 
+        let resources = self.monitor.poll(app.show_resources, &app.config.data_dir);
+        let button = &mut self.system_button;
         self.terminal.draw(|frame| {
+            *button = system_button_area(frame.area());
             render_ui(
                 frame,
                 app,
@@ -71,6 +81,7 @@ impl UiRenderer {
                 busy_frame,
                 help_visible,
                 mouse_toast,
+                resources,
             );
         })?;
         // The indicator advances on a clock, not on the redraw: the
@@ -82,6 +93,10 @@ impl UiRenderer {
             self.busy_frame = self.busy_frame.wrapping_add(1);
         }
         Ok(())
+    }
+
+    pub fn system_button_hit(&self, x: u16, y: u16) -> bool {
+        self.system_button.contains((x, y).into())
     }
 
     pub fn scroll_up(&mut self, lines: usize) {
@@ -121,6 +136,13 @@ pub fn renderer_mode() -> &'static str {
     RENDERER_MODE
 }
 
+fn system_button_area(area: Rect) -> Rect {
+    if area.width < 38 || area.height == 0 {
+        return Rect::default();
+    }
+    Rect::new(area.right() - 11, area.bottom() - 1, 11, 1)
+}
+
 fn render_ui(
     frame: &mut Frame,
     app: &AppState,
@@ -131,6 +153,7 @@ fn render_ui(
     busy_frame: usize,
     help_visible: bool,
     mouse_toast: Option<bool>,
+    resources: Option<Resources>,
 ) {
     let output_buffer = &app.output_buffer;
     let input_buffer = &app.input_buffer;
@@ -158,15 +181,9 @@ fn render_ui(
         .clamp(1, MAX_PROMPT_ROWS);
     let prompt_height = prompt.rows.len().clamp(1, max_prompt_rows) as u16;
 
-    // The search bar takes a row of its own, above the prompt, so the
-    // query never competes with what the operator is typing.
-    //
-    // The tool activity strip sits between the conversation and the
-    // search bar: one bordered box, at most three calls, taking the
-    // full width. The side panel it replaces took a third of the
-    // screen for the same information and left the conversation in a
-    // narrow column; the strip gives that width back.
-    let strip = ToolActivityStrip::new(&app.tool_activity).with_phase(app.live_phase(), busy_frame);
+    let strip = ToolActivityStrip::new(&app.tool_activity)
+        .with_phase(app.live_phase(), busy_frame)
+        .expanded(app.expand_tools);
     let strip_rows = strip.height();
 
     // The strip is a luxury on a short terminal. The conversation
@@ -211,10 +228,10 @@ fn render_ui(
         idx += 1;
     }
 
-    // The conversation gets the full width of the terminal. The tool
-    // calls live in one place — the strip under the conversation —
-    // so they are not duplicated into the transcript as well.
-    let body_area = chunks[idx];
+    let body_area = match resources {
+        Some(data) => crate::widgets::render_resources(frame, chunks[idx], data),
+        None => chunks[idx],
+    };
     frame.render_stateful_widget(
         OutputBody::with_search(output_buffer, search),
         body_area,
@@ -234,10 +251,29 @@ fn render_ui(
     }
 
     frame.render_stateful_widget(PromptWidget::new(&prompt), chunks[next], prompt_state);
+    let button = system_button_area(frame.area());
+    let mut status_area = chunks[next + 1];
+    status_area.width = status_area.width.saturating_sub(button.width);
     frame.render_widget(
         StatusBar::new(status_context, timestamp, busy_frame),
-        chunks[next + 1],
+        status_area,
     );
+    if button.width > 0 {
+        let color = if resources.is_some() {
+            Color::LightGreen
+        } else {
+            Color::Cyan
+        };
+        frame.render_widget(
+            Paragraph::new(" F4 System ").style(
+                Style::default()
+                    .bg(color)
+                    .fg(Color::Black)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            button,
+        );
+    }
 
     // The caret is drawn by the prompt widget, not by the terminal.
     //
@@ -444,5 +480,72 @@ mod tests {
     #[test]
     fn renderer_reports_ratatui_mode() {
         assert_eq!(renderer_mode(), "ratatui");
+    }
+}
+
+#[cfg(test)]
+mod cockpit_tests {
+    use super::*;
+    use crate::{config::TuiConfig, resources::Capacity};
+    use ratatui::backend::TestBackend;
+
+    #[test]
+    fn resources_fit_beside_or_above_chat_without_covering_tools_or_prompt() {
+        let mut app = AppState::new(TuiConfig::from_iter([("MEMPHIS_DATA_DIR", "/fixture")]));
+        app.set_input_text("Zażółć".into());
+        app.begin_tool_activity("call", "memphis_exec");
+        let sample = Resources {
+            cpu: Some(26),
+            ram: Some(Capacity {
+                total: 4 << 30,
+                available: 1 << 30,
+            }),
+            disk: Some(Capacity {
+                total: 64 << 30,
+                available: 32 << 30,
+            }),
+        };
+
+        for (width, height) in [(115, 28), (72, 18), (30, 8), (12, 4)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal
+                .draw(|frame| {
+                    render_ui(
+                        frame,
+                        &app,
+                        &app.render_status_bar_context(),
+                        "12:00",
+                        &mut ScrollState::new(),
+                        &mut PromptState::default(),
+                        0,
+                        false,
+                        None,
+                        Some(sample),
+                    );
+                })
+                .unwrap();
+            let buf = terminal.backend().buffer();
+            let text = (0..height)
+                .map(|y| (0..width).map(|x| buf[(x, y)].symbol()).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let button = system_button_area(buf.area);
+            if width >= 72 {
+                assert!(
+                    text.contains("F4 System") && text.contains("32.0 GiB"),
+                    "{text}"
+                );
+                assert!(text.contains("26%") && text.contains("75%"), "{text}");
+                assert!(
+                    text.contains("Zażółć") && text.contains("running"),
+                    "{text}"
+                );
+                assert_eq!(text.contains("Dysk danych"), width >= 94);
+                assert!(button.contains((width - 1, height - 1).into()));
+                assert!(!button.contains((width - 1, height - 2).into()));
+            } else {
+                assert!(button.is_empty());
+            }
+        }
     }
 }

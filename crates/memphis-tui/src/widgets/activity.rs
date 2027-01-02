@@ -1,16 +1,5 @@
-//! The tool activity strip: one compact, bordered place for the last
-//! few tool calls of the running turn.
-//!
-//! This replaces the side panel that used to own a third of the screen
-//! and list up to fourteen calls. The strip takes the width the panel
-//! took and gives it back to the conversation, and it shows three calls
-//! instead of fourteen: the operator needs to know what the agent is
-//! doing right now, not to read a log of the last quarter of an hour.
-//!
-//! The rule this widget follows: **shape, not payload**. It shows the
-//! operation's name, its state and — once it is over — how long it
-//! took. It never shows raw tool output, and it never claims an
-//! outcome the runtime did not report.
+//! Live provider phase and recent tool outcomes. The transcript keeps its
+//! space on short screens. F6 expands the same list on larger displays.
 
 use ratatui::{
     buffer::Buffer,
@@ -21,59 +10,83 @@ use ratatui::{
 };
 use unicode_width::UnicodeWidthStr;
 
-use crate::app::{ToolActivity, ToolOutcome};
+use crate::app::{LivePhase, ToolActivity, ToolOutcome, TurnStage};
 use crate::sanitize::sanitize_for_tui;
 
-/// How many tool calls the strip lists at most.
-///
-/// Three is the number that answers "what is the agent doing now?"
-/// without becoming a second transcript. Older calls scroll out of the
-/// strip; the durable record of every call stays in the database.
-pub const MAX_VISIBLE_CALLS: usize = 3;
+const MAX_VISIBLE_CALLS: usize = 3;
+const EXPANDED_CALLS: usize = 10;
 
-/// The strip, as the cockpit shows it.
 pub struct ToolActivityStrip<'a> {
     activity: &'a [ToolActivity],
-    phase: Option<(&'static str, u64)>,
+    phase: Option<LivePhase>,
     frame: usize,
+    expanded: bool,
 }
 
 impl<'a> ToolActivityStrip<'a> {
     pub fn new(activity: &'a [ToolActivity]) -> Self {
-        Self { activity, phase: None, frame: 0 }
+        Self {
+            activity,
+            phase: None,
+            frame: 0,
+            expanded: false,
+        }
     }
 
-    pub fn with_phase(mut self, phase: Option<(&'static str, u64)>, frame: usize) -> Self {
+    pub fn with_phase(mut self, phase: Option<LivePhase>, frame: usize) -> Self {
         self.phase = phase;
         self.frame = frame;
         self
     }
 
-    /// The calls the strip shows: the most recent ones, oldest first.
-    fn shown(&self) -> Vec<&ToolActivity> {
-        let mut shown: Vec<&ToolActivity> = self
-            .activity
-            .iter()
-            .rev()
-            .take(MAX_VISIBLE_CALLS)
-            .collect();
-        shown.reverse();
-        shown
+    pub fn expanded(mut self, expanded: bool) -> Self {
+        self.expanded = expanded;
+        self
     }
 
-    /// The rows the strip needs, borders included.
-    ///
-    /// Zero when there is nothing to show: an empty bordered box is a
-    /// hole in the screen, not information.
+    fn visible_calls(&self) -> usize {
+        self.activity.len().min(if self.expanded {
+            EXPANDED_CALLS
+        } else {
+            MAX_VISIBLE_CALLS
+        })
+    }
+
     pub fn height(&self) -> u16 {
-        let shown = self.shown().len();
-        if self.phase.is_some() {
-            shown.max(1) as u16 + 2
-        } else if shown == 0 {
+        let rows = self.visible_calls() + usize::from(self.phase.is_some());
+        if rows == 0 {
             0
         } else {
-            shown as u16 + 2
+            rows as u16 + 2
         }
+    }
+
+    fn phase_line(&self, phase: LivePhase, width: usize) -> Line<'static> {
+        let stage = phase
+            .stage_seconds
+            .map(|s| format!(" · {s}s"))
+            .unwrap_or_default();
+        let description = match phase.stage {
+            TurnStage::Thinking => "Rozumowanie · sygnał modelu".into(),
+            TurnStage::Waiting if phase.actions > 0 => {
+                "Oczekiwanie na odpowiedź po narzędziu".into()
+            }
+            TurnStage::Waiting => "Oczekiwanie na pierwszy fragment".into(),
+            TurnStage::Writing => format!("Odebrano {} znaków", phase.output_chars),
+            TurnStage::Tool => "Obsługa żądania narzędzia".into(),
+            TurnStage::Result => "Przetwarzanie wyniku".into(),
+            TurnStage::Cancelling => "Oczekiwanie na potwierdzenie przerwania".into(),
+            TurnStage::Preparing => "Przygotowanie kontekstu rozmowy".into(),
+        };
+        let request = if phase.requests == 0 {
+            String::new()
+        } else {
+            format!("  ·  model #{}", phase.requests)
+        };
+        Line::styled(
+            clip_to_width(&format!("  {description}{stage}{request}"), width),
+            Style::default().fg(Color::LightBlue),
+        )
     }
 
     /// One tool call: the mark, the label, the state and the duration.
@@ -86,28 +99,43 @@ impl<'a> ToolActivityStrip<'a> {
         let label = sanitize_for_tui(&call.label());
         let state = call.state_label();
         let duration = match call.outcome {
-            ToolOutcome::Pending | ToolOutcome::Unknown => String::new(),
+            ToolOutcome::Pending => call
+                .started
+                .map(|at| format!("{}s", at.elapsed().as_secs()))
+                .unwrap_or_default(),
+            ToolOutcome::Unknown => String::new(),
             _ => call.duration_label(),
         };
         let prefix = format!("{mark} ");
-        let suffix = if duration.is_empty() { format!(" {state}") } else { format!(" {state} {duration}") };
-        let prefix_width = UnicodeWidthStr::width(prefix.as_str());
-        let suffix_width = UnicodeWidthStr::width(suffix.as_str());
-        let label_room = width.saturating_sub(prefix_width + suffix_width);
-        let label = clip_to_width(&label, label_room);
-        let used = prefix_width + UnicodeWidthStr::width(label.as_str()) + suffix_width;
-        let summary = sanitize_for_tui(&call.summary());
-        let extra = width.saturating_sub(used);
-        let summary = if extra > 1 { clip_to_width(&summary, extra - 1) } else { String::new() };
-        let mut spans = vec![Span::styled(prefix, Style::default().fg(color)),
-                             Span::styled(label, Style::default().fg(Color::White)),
-                             Span::styled(suffix, Style::default().fg(color))];
-        if !summary.is_empty() {
-            spans.push(Span::styled(format!(" {summary}"), Style::default().fg(Color::DarkGray)));
-        }
+        let suffix = if duration.is_empty() {
+            format!(" {state}")
+        } else {
+            format!(" {state} {duration}")
+        };
+        let fixed = prefix.width() + suffix.width();
+        let label = clip_to_width(&label, width.saturating_sub(fixed));
+        let extra = width.saturating_sub(fixed + label.width());
+        let summary = sanitize_for_tui(&call.summary()).replace(['\n', '\t'], " ");
+        let detail = if summary.is_empty() || summary == label || summary.starts_with("error:") {
+            String::new()
+        } else {
+            clip_to_width(&format!("  {summary}"), extra)
+        };
+        let padding = " ".repeat(extra.saturating_sub(detail.width()));
+        let spans = vec![
+            Span::styled(prefix, Style::default().fg(color)),
+            Span::styled(
+                label,
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(detail, Style::default().fg(Color::Gray)),
+            Span::raw(padding),
+            Span::styled(suffix, Style::default().fg(color)),
+        ];
         Line::from(spans)
     }
-
 }
 
 /// Clip a string to a number of terminal columns.
@@ -147,12 +175,13 @@ impl Widget for ToolActivityStrip<'_> {
         let width = (area.width as usize).saturating_sub(2);
 
         let mut lines: Vec<Line<'static>> = Vec::new();
-        let shown = self.shown();
-        if shown.is_empty() && self.phase.is_some() {
-            lines.push(Line::styled("  Brak wywołań narzędzi", Style::default().fg(Color::DarkGray)));
+        let rows = area.height.saturating_sub(2) as usize;
+        let reserve_phase = self.phase.is_some() && (rows > 1 || self.activity.is_empty());
+        if let Some(phase) = self.phase.filter(|_| reserve_phase) {
+            lines.push(self.phase_line(phase, width));
         }
-        let visible = (area.height as usize).saturating_sub(2);
-        for call in shown.iter().skip(shown.len().saturating_sub(visible)) {
+        let visible = self.visible_calls().min(rows.saturating_sub(lines.len()));
+        for call in &self.activity[self.activity.len() - visible..] {
             lines.push(Self::call_line(call, width));
         }
 
@@ -162,9 +191,23 @@ impl Widget for ToolActivityStrip<'_> {
             .border_style(Style::default().fg(Color::DarkGray))
             .title(Span::styled(
                 match self.phase {
-                    Some((label, seconds)) => {
+                    Some(LivePhase {
+                        stage,
+                        seconds,
+                        actions,
+                        ..
+                    }) => {
+                        let label = match stage {
+                            TurnStage::Preparing => "Przygotowanie",
+                            TurnStage::Waiting => "Czekam na model",
+                            TurnStage::Thinking => "Model analizuje",
+                            TurnStage::Writing => "Pisanie odpowiedzi",
+                            TurnStage::Tool => "Wywołanie narzędzia",
+                            TurnStage::Result => "Wynik narzędzia",
+                            TurnStage::Cancelling => "Zatrzymywanie",
+                        };
                         let pulse = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"][self.frame % 8];
-                        format!(" {pulse} {label} · {seconds}s · Akcje {} ", self.activity.len())
+                        format!(" {pulse} {label} · {seconds}s · Akcje {actions} ")
                     }
                     None => " tools ".to_string(),
                 },
@@ -173,6 +216,22 @@ impl Widget for ToolActivityStrip<'_> {
                     .add_modifier(Modifier::BOLD),
             ));
 
+        let block = if width >= 32 && self.activity.len() > MAX_VISIBLE_CALLS {
+            let toggle = if self.expanded {
+                "F6 zwiń"
+            } else {
+                "F6 rozwiń"
+            };
+            block.title_bottom(
+                Line::styled(
+                    format!(" {visible}/{} · {toggle} ", self.activity.len()),
+                    Style::default().fg(Color::Cyan),
+                )
+                .right_aligned(),
+            )
+        } else {
+            block
+        };
         Paragraph::new(lines).block(block).render(area, buf);
     }
 }
@@ -183,24 +242,51 @@ mod tests {
     #[test]
     fn thinking_is_visible_before_the_first_tool_and_releases_the_space() {
         let mut terminal = Terminal::new(TestBackend::new(54, 3)).unwrap();
-        let strip = ToolActivityStrip::new(&[]).with_phase(Some(("Model analizuje", 9)), 0);
+        let strip = ToolActivityStrip::new(&[]).with_phase(
+            Some(LivePhase {
+                stage: TurnStage::Thinking,
+                seconds: 9,
+                stage_seconds: Some(3),
+                requests: 2,
+                actions: 0,
+                output_chars: 0,
+            }),
+            0,
+        );
         assert_eq!(strip.height(), 3);
-        terminal.draw(|frame| frame.render_widget(strip, frame.area())).unwrap();
-        let row: String = (0..54).map(|x| terminal.backend().buffer()[(x,0)].symbol()).collect();
+        terminal
+            .draw(|frame| frame.render_widget(strip, frame.area()))
+            .unwrap();
+        let row: String = (0..54)
+            .map(|x| terminal.backend().buffer()[(x, 0)].symbol())
+            .collect();
         assert!(row.contains("Model analizuje · 9s · Akcje 0"));
+        let status: String = (0..54)
+            .map(|x| terminal.backend().buffer()[(x, 1)].symbol())
+            .collect();
+        assert!(
+            status.contains("Rozumowanie") && status.contains("3s") && status.contains("model #2")
+        );
         assert_eq!(ToolActivityStrip::new(&[]).height(), 0);
     }
 
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
 
-    fn call(id: &str, name: &str, display: &str, outcome: ToolOutcome, elapsed_ms: u64) -> ToolActivity {
+    fn call(
+        id: &str,
+        name: &str,
+        display: &str,
+        outcome: ToolOutcome,
+        elapsed_ms: u64,
+    ) -> ToolActivity {
         ToolActivity {
             id: id.to_string(),
             name: name.to_string(),
             display: display.to_string(),
             outcome,
             elapsed_ms,
+            started: None,
         }
     }
 
@@ -224,19 +310,40 @@ mod tests {
     }
 
     #[test]
+    fn expanded_list_shows_more_actions_and_live_durations() {
+        let mut calls = vec![call("1", "memphis_exec", "git diff", ToolOutcome::Succeeded, 23); 7];
+        let last = calls.last_mut().unwrap();
+        last.outcome = ToolOutcome::Pending;
+        last.started = Some(std::time::Instant::now() - std::time::Duration::from_secs(8));
+        let strip = ToolActivityStrip::new(&calls).expanded(true);
+        assert_eq!(strip.height(), 9);
+        let mut terminal = Terminal::new(TestBackend::new(54, 9)).unwrap();
+        terminal
+            .draw(|frame| frame.render_widget(strip, frame.area()))
+            .unwrap();
+        let row: String = (0..54)
+            .map(|x| terminal.backend().buffer()[(x, 7)].symbol())
+            .collect();
+        assert!(
+            row.contains("git diff") && row.contains("running 8s"),
+            "{row}"
+        );
+    }
+
+    #[test]
     fn a_pending_call_says_it_is_running_and_not_that_it_succeeded() {
-        let activity = vec![call(
-            "c1",
-            "memphis_exec",
-            "",
-            ToolOutcome::Pending,
-            0,
-        )];
+        let activity = vec![call("c1", "memphis_exec", "", ToolOutcome::Pending, 0)];
         let content = render(&activity, 60, 5);
         assert!(content.contains("running"), "got:\n{content}");
         assert!(content.contains("exec"), "got:\n{content}");
-        assert!(!content.contains("ok "), "a pending call is not ok:\n{content}");
-        assert!(!content.contains('✓'), "a pending call is not a success:\n{content}");
+        assert!(
+            !content.contains("ok "),
+            "a pending call is not ok:\n{content}"
+        );
+        assert!(
+            !content.contains('✓'),
+            "a pending call is not a success:\n{content}"
+        );
     }
 
     #[test]
@@ -272,17 +379,17 @@ mod tests {
 
     #[test]
     fn an_unknown_outcome_is_not_reported_as_success() {
-        let activity = vec![call(
-            "c1",
-            "memphis_exec",
-            "",
-            ToolOutcome::Unknown,
-            0,
-        )];
+        let activity = vec![call("c1", "memphis_exec", "", ToolOutcome::Unknown, 0)];
         let content = render(&activity, 60, 5);
         assert!(content.contains("outcome unknown"), "got:\n{content}");
-        assert!(!content.contains('✓'), "unknown is not a success:\n{content}");
-        assert!(!content.contains('✗'), "unknown is not a failure:\n{content}");
+        assert!(
+            !content.contains('✓'),
+            "unknown is not a success:\n{content}"
+        );
+        assert!(
+            !content.contains('✗'),
+            "unknown is not a failure:\n{content}"
+        );
     }
 
     #[test]
@@ -294,7 +401,10 @@ mod tests {
             call("c4", "memphis_four", "four", ToolOutcome::Succeeded, 4),
         ];
         let content = render(&activity, 60, 6);
-        assert!(!content.contains("one"), "the oldest call scrolled out:\n{content}");
+        assert!(
+            !content.contains("one"),
+            "the oldest call scrolled out:\n{content}"
+        );
         assert!(content.contains("two"), "got:\n{content}");
         assert!(content.contains("three"), "got:\n{content}");
         assert!(content.contains("four"), "got:\n{content}");
@@ -326,7 +436,10 @@ mod tests {
         )];
         let content = render(&activity, 24, 5);
         assert!(content.contains("chain verify"), "got:\n{content}");
-        assert!(content.contains("1.5s"), "the duration survives:\n{content}");
+        assert!(
+            content.contains("1.5s"),
+            "the duration survives:\n{content}"
+        );
     }
 
     #[test]
@@ -341,7 +454,10 @@ mod tests {
         let content = render(&activity, 40, 1);
         // A one-row strip has no room for a border; ratatui drops the
         // text rather than panicking.
-        assert!(!content.contains("✓"), "no outcome fits in a one-row strip: {content}");
+        assert!(
+            !content.contains("✓"),
+            "no outcome fits in a one-row strip: {content}"
+        );
     }
 
     #[test]
@@ -354,19 +470,16 @@ mod tests {
             2_000,
         )];
         let content = render(&activity, 30, 5);
-        assert!(content.contains("2.0s"), "the duration survives:\n{content}");
+        assert!(
+            content.contains("2.0s"),
+            "the duration survives:\n{content}"
+        );
     }
 
     #[test]
     fn the_strip_has_no_height_without_calls() {
         assert_eq!(ToolActivityStrip::new(&[]).height(), 0);
-        let activity = vec![call(
-            "c1",
-            "memphis_exec",
-            "x",
-            ToolOutcome::Succeeded,
-            1,
-        )];
+        let activity = vec![call("c1", "memphis_exec", "x", ToolOutcome::Succeeded, 1)];
         assert_eq!(ToolActivityStrip::new(&activity).height(), 3);
     }
 }

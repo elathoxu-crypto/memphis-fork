@@ -6,6 +6,8 @@ use ratatui::{
     widgets::{Paragraph, Widget},
 };
 
+use unicode_width::UnicodeWidthStr;
+
 use crate::app::{ContextPressureLevel, StatusBarContext};
 use crate::sanitize::{sanitize_for_tui, validate_provider_name};
 
@@ -74,6 +76,7 @@ pub fn status_bar_parts(
     context: &StatusBarContext,
     timestamp: &str,
     busy_frame: usize,
+    width: usize,
 ) -> StatusBarParts {
     let indicator = if context.connected { "●" } else { "○" };
     let degraded_icon = if context.degraded { " ⚠" } else { "" };
@@ -98,12 +101,7 @@ pub fn status_bar_parts(
                 .live_output_tokens
                 .map(|tokens| format!("out~:{tokens}"))
         })
-        .or_else(|| {
-            context
-                .token_usage
-                .as_ref()
-                .map(format_status_token_usage)
-        })
+        .or_else(|| context.token_usage.as_ref().map(format_status_token_usage))
         .unwrap_or_else(|| "tok:?".to_string());
     let pressure = context
         .context_pressure
@@ -144,33 +142,63 @@ pub fn status_bar_parts(
         .map(|value| format!(" · effort:{value}"))
         .unwrap_or_default();
 
+    // Reserve activity first. Drop whole fields instead of showing the
+    // beginning of a session ID or a token count cut in half by F4.
+    let available =
+        width.saturating_sub(activity.width() + spinner.as_ref().map_or(0, |s| s.width() + 1));
+    let state = format!("{degraded_icon}{indicator}");
+    let pressure = pressure
+        .map(|text| format!(" · {text}"))
+        .unwrap_or_default();
+    let usage = format!("{context_window}{pressure} · {token_usage} · ");
+    let mut prefix = format!("{state} [Mode:{mode}] {provider}/{model}{effort} · {usage}");
+    if prefix.width() > available {
+        prefix = [
+            format!("{state} {provider}/{model} · {usage}"),
+            format!("{state} {model} · {usage}"),
+            format!("{state} {usage}"),
+            format!("{state} {token_usage} · "),
+            format!("{state} "),
+        ]
+        .into_iter()
+        .find(|line| line.width() <= available)
+        .unwrap_or_default();
+    }
+    let mut free = available.saturating_sub(prefix.width());
+    let mut suffix = String::new();
+    for field in [
+        format!(" · PULSE:{pulse}"),
+        format!(" · session:{session}"),
+        format!(" · {timestamp}"),
+    ] {
+        if field.width() <= free {
+            free -= field.width();
+            suffix.push_str(&field);
+        }
+    }
+
     StatusBarParts {
-        prefix: format!(
-            "{degraded_icon}{indicator} [Mode:{mode}] {provider}/{model}{effort} · {context_window}{} · {token_usage} · ",
-            pressure
-                .as_ref()
-                .map(|pressure| format!(" · {pressure}"))
-                .unwrap_or_default(),
-        ),
+        prefix,
         spinner,
         activity,
-        suffix: format!(" · PULSE:{pulse} · session:{session} · {timestamp}"),
+        suffix,
     }
 }
 
 /// The whole status bar as one string.
 #[cfg(test)]
-pub fn status_bar_text(
-    context: &StatusBarContext,
-    timestamp: &str,
-    busy_frame: usize,
-) -> String {
-    status_bar_parts(context, timestamp, busy_frame).text()
+pub fn status_bar_text(context: &StatusBarContext, timestamp: &str, busy_frame: usize) -> String {
+    status_bar_parts(context, timestamp, busy_frame, usize::MAX).text()
 }
 
 impl Widget for StatusBar<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
-        let parts = status_bar_parts(self.context, self.timestamp, self.busy_frame);
+        let parts = status_bar_parts(
+            self.context,
+            self.timestamp,
+            self.busy_frame,
+            area.width as usize,
+        );
 
         let style = Style::default()
             .bg(Color::Rgb(0, 0, 128))
@@ -184,10 +212,10 @@ impl Widget for StatusBar<'_> {
             .fg(Color::Rgb(140, 160, 215));
 
         let width = area.width as usize;
-        let used = parts.prefix.chars().count()
-            + parts.spinner.as_ref().map(|s| s.chars().count()).unwrap_or(0)
-            + parts.activity.chars().count()
-            + parts.suffix.chars().count();
+        let used = parts.prefix.width()
+            + parts.spinner.as_ref().map_or(0, |s| s.width() + 1)
+            + parts.activity.width()
+            + parts.suffix.width();
         let padding = width.saturating_sub(used);
 
         let mut spans: Vec<Span> = vec![Span::styled(parts.prefix, style)];
@@ -285,6 +313,20 @@ mod tests {
             },
             cognitive_mode: "A".to_string(),
             pulse_health: "healthy".to_string(),
+        }
+    }
+
+    #[test]
+    fn short_status_bar_keeps_the_live_state_and_whole_fields() {
+        let mut ctx = make_context(false);
+        ctx.busy = true;
+        ctx.activity = Some("native chat".into());
+        ctx.model = "model-東京".into();
+        for width in [24, 55, 74, 108] {
+            let text = status_bar_parts(&ctx, "14:32:05", 2, width).text();
+            assert!(text.width() <= width, "{text}");
+            assert!(text.contains("busy native chat"));
+            assert!(!text.contains("session:") || text.contains("session:mem0"));
         }
     }
 

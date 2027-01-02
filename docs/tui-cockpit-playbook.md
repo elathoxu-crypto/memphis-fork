@@ -10,6 +10,35 @@ something" to "I measured that it changed something".
 
 ---
 
+## Live turn and system panel
+
+During a native turn, the strip above the prompt shows the current phase,
+total turn time, time in the phase and provider request number. Retries also
+count as requests. A reasoning indicator appears only when the stream signals
+thinking. Hidden text stays private. Output length is a count of received
+characters, independent of token usage.
+
+The three most recent calls appear in order. **F6** expands the list to ten
+when space permits. Each row keeps the action and adds its observed result
+and elapsed time. For example, an execution can show `git status · exit=0`.
+Descriptions use a fixed vocabulary and numeric details. Paths, shell
+arguments, query text and raw results stay out of the strip. A call whose
+outcome was never observed displays `outcome unknown`. Historical records
+can lack timing and action details.
+
+**F4** toggles the system panel. With mouse capture enabled (**F2**), clicking
+**F4 System** at the bottom right has the same effect. The panel samples
+every two seconds while open and becomes one line on compact terminals.
+CPU usage needs two samples. CPU and memory use Linux procfs. Disk space
+uses the filesystem containing the data directory on Unix. The gauge shows
+the fraction unavailable to this user, including reserved space. A dash
+means a sample is unavailable. These are host observations.
+
+For a smoke test, use a temporary home and a local provider fixture. Check a
+reasoning signal, a slow tool, a nonzero exit, and a response after the tool.
+Resize to 80×24 and 34×12, open help, and check that F4 and F6 preserve a
+partially typed prompt. Use invented data for captures.
+
 ## The commands
 
 ```bash

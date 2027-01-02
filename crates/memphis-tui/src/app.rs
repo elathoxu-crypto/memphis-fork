@@ -488,9 +488,51 @@ pub struct ToolActivity {
     pub outcome: ToolOutcome,
     /// How long it took, in milliseconds. Zero while the call is pending.
     pub elapsed_ms: u64,
+    pub started: Option<std::time::Instant>,
 }
 
 impl ToolActivity {
+    /// The durable display field can include a command error, a title or a
+    /// filename. Keep only the numeric results used by the live strip.
+    fn result(name: &str, display: &str) -> String {
+        if display.starts_with("error:") {
+            return String::new();
+        }
+        let number = |marker: &str, label: &str| {
+            display.rsplit_once(marker)
+                .and_then(|(_, count)| count.parse::<i32>().ok())
+                .map(|value| format!("{label}{value}"))
+                .unwrap_or_default()
+        };
+        let count = |prefix: &str, suffix: &str, label: &str| {
+            display.strip_prefix(prefix)
+                .and_then(|s| s.strip_suffix(suffix))
+                .and_then(|n| n.parse::<u64>().ok())
+                .map(|n| format!("{label}{n}"))
+                .unwrap_or_default()
+        };
+        match name {
+            "memphis_exec" | "memphis_git" => number("exit=", "exit="),
+            "memphis_recall" | "memphis_search" | "memphis_grep" => number("hits=", "trafienia "),
+            "memphis_case_query" => number("rows=", "wiersze "),
+            "memphis_glob" => number("files=", "pliki "),
+            "memphis_case_append" => number("index=", "indeks "),
+            "memphis_cron_script" => count("cron entries=", "", "wpisy "),
+            "memphis_web_fetch" => count("fetched ", " bytes", "bajty "),
+            "memphis_brave_search" => count("", " results", "wyniki "),
+            "memphis_code_read" => display.split_once(" lines (of ")
+                .and_then(|(head, _)| head.strip_prefix("read ")?.parse::<u64>().ok())
+                .map(|n| format!("odczytano {n} w."))
+                .unwrap_or_default(),
+            "memphis_chain_verify" | "memphis_chain_query" => display
+                .strip_suffix(" blocks)")
+                .and_then(|v| v.rsplit([' ', '(']).next()?.parse::<u64>().ok())
+                .map(|n| format!("bloki {n}"))
+                .unwrap_or_default(),
+            _ => String::new(),
+        }
+    }
+
     /// The short label the strip shows: `memphis_chain_verify` becomes
     /// `chain verify`, `memphis_exec` becomes `exec`.
     ///
@@ -702,7 +744,7 @@ struct ActiveCommand {
 #[derive(Debug)]
 #[allow(dead_code)]
 enum WorkerEvent {
-    ChatPhase(&'static str),
+    ChatPhase(TurnStage),
     ChatChunk {
         tone: LineTone,
         chunk: String,
@@ -710,9 +752,7 @@ enum WorkerEvent {
     ChatUsage(TokenUsageSummary),
     /// A native tool is about to run inside the chat loop.
     ///
-    /// The payload carries the tool's name and the provider's
-    /// tool-call id, and nothing else: no arguments, no result, and
-    /// no outcome that has not happened yet.
+    /// Only the call id, name and a bounded description cross this boundary.
     ChatToolStarted {
         id: String,
         name: String,
@@ -777,6 +817,27 @@ struct TelegramSendRecord {
     error: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnStage {
+    Preparing,
+    Waiting,
+    Thinking,
+    Writing,
+    Tool,
+    Result,
+    Cancelling,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct LivePhase {
+    pub stage: TurnStage,
+    pub seconds: u64,
+    pub stage_seconds: Option<u64>,
+    pub requests: usize,
+    pub actions: usize,
+    pub output_chars: usize,
+}
+
 #[derive(Debug)]
 pub struct AppState {
     pub config: TuiConfig,
@@ -801,7 +862,12 @@ pub struct AppState {
     /// per call, with the outcome and the duration. The raw payload
     /// is never in this list — it lives in the transcript.
     pub tool_activity: Vec<ToolActivity>,
-    phase: &'static str,
+    pub show_resources: bool,
+    pub expand_tools: bool,
+    phase: TurnStage,
+    phase_started: std::time::Instant,
+    requests: usize,
+    action_count: usize,
     turn_started: Option<std::time::Instant>,
     /// Keep each model's session override separate. In particular, "none"
     /// belongs to DeepSeek and must never carry over to M3.1.
@@ -878,7 +944,12 @@ impl AppState {
             last_search_query: String::new(),
             last_assistant_answer: None,
             tool_activity: Vec::new(),
-            phase: "",
+            show_resources: false,
+            expand_tools: false,
+            phase: TurnStage::Preparing,
+            phase_started: std::time::Instant::now(),
+            requests: 0,
+            action_count: 0,
             turn_started: None,
             configured_effort: None,
             effort_overrides: HashMap::new(),
@@ -887,7 +958,7 @@ impl AppState {
             history: Vec::new(),
             history_index: None,
             help_visible: false,
-            mouse_captured: true,
+            mouse_captured: false,
             mouse_capture_toast: None,
             chat_session_id: "primary::operator:local".to_string(),
             chat_provider: None,
@@ -1034,9 +1105,10 @@ impl AppState {
         self.tool_activity = recent.into_iter().enumerate().map(|(index, entry)| ToolActivity {
             id: format!("history:{index}"),
             name: entry.tool_name.clone().unwrap_or_else(|| "tool".to_string()),
-            display: entry.content.clone(),
+            display: ToolActivity::result(entry.tool_name.as_deref().unwrap_or_default(), &entry.content),
             outcome: ToolOutcome::Unknown,
             elapsed_ms: 0,
+            started: None,
         }).collect();
     }
 
@@ -1261,12 +1333,14 @@ impl AppState {
     /// of the call is the operation row in the database, and the
     /// tool's normalized display is persisted with the transcript.
     pub fn begin_tool_activity(&mut self, id: &str, name: &str) {
+        self.action_count += 1;
         self.tool_activity.push(ToolActivity {
             id: id.to_string(),
             name: name.to_string(),
             display: String::new(),
             outcome: ToolOutcome::Pending,
             elapsed_ms: 0,
+            started: Some(std::time::Instant::now()),
         });
         self.trim_tool_activity();
     }
@@ -1297,17 +1371,30 @@ impl AppState {
         } else {
             ToolOutcome::Succeeded
         };
-        if let Some(entry) = self.tool_activity.iter_mut().rev().find(|entry| entry.id == id) {
+        // Preserve the request description after completion. A failed
+        // dispatch can include paths or arguments in the error message.
+        let result = ToolActivity::result(name, display);
+        if let Some(entry) = self.tool_activity.iter_mut().rev().find(|entry| {
+            entry.id == id && entry.outcome == ToolOutcome::Pending
+        }) {
             entry.name = name.to_string();
-            entry.display = display.to_string();
+            if entry.display.is_empty() || result.starts_with(&entry.display) {
+                entry.display = result;
+            } else if !result.is_empty() {
+                entry.display.push_str(" · ");
+                entry.display.push_str(&result);
+            }
+            entry.started = None;
             entry.outcome = outcome;
             entry.elapsed_ms = elapsed_ms;
             return;
         }
+        self.action_count += 1;
         self.tool_activity.push(ToolActivity {
             id: id.to_string(),
             name: name.to_string(),
-            display: display.to_string(),
+            display: result,
+            started: None,
             outcome,
             elapsed_ms,
         });
@@ -1325,6 +1412,7 @@ impl AppState {
         for entry in self.tool_activity.iter_mut() {
             if entry.outcome == ToolOutcome::Pending {
                 entry.outcome = ToolOutcome::Unknown;
+                entry.started = None;
             }
         }
     }
@@ -1562,6 +1650,14 @@ impl AppState {
                 ..
             } => {
                 self.change_effort("next");
+                AppAction::None
+            }
+            KeyEvent { code: KeyCode::F(4), .. } => {
+                self.show_resources = !self.show_resources;
+                AppAction::None
+            }
+            KeyEvent { code: KeyCode::F(6), .. } => {
+                self.expand_tools = !self.expand_tools;
                 AppAction::None
             }
             // F5 forces a refresh, same as Ctrl+R. The main loop's
@@ -1928,15 +2024,32 @@ impl AppState {
         }
     }
 
-    pub fn live_phase(&self) -> Option<(&'static str, u64)> {
+    fn set_phase(&mut self, phase: TurnStage) {
+        if self.phase != phase {
+            self.phase = phase;
+            self.phase_started = std::time::Instant::now();
+        }
+    }
+
+    pub fn live_phase(&self) -> Option<LivePhase> {
         let started = self.turn_started?;
         let cancelling = self.active_command.as_ref().is_some_and(|c| c.cancel_requested);
-        Some((if cancelling { "Zatrzymywanie" } else { self.phase }, started.elapsed().as_secs()))
+        Some(LivePhase {
+            stage: if cancelling { TurnStage::Cancelling } else { self.phase },
+            seconds: started.elapsed().as_secs(),
+            stage_seconds: (!cancelling).then(|| self.phase_started.elapsed().as_secs()),
+            requests: self.requests,
+            actions: self.action_count,
+            output_chars: self.live_output_chars.unwrap_or_default(),
+        })
     }
 
     fn start_chat_task(&mut self, mut client: MemphisClient, prompt_text: String) {
         self.turn_started = Some(std::time::Instant::now());
-        self.phase = "Przygotowanie";
+        self.phase_started = std::time::Instant::now();
+        self.phase = TurnStage::Preparing;
+        self.requests = 0;
+        self.action_count = 0;
         self.tool_activity.clear();
         self.turn_truncated = false;
         if let Some((flash, level)) = self.active_effort() {
@@ -1961,8 +2074,8 @@ impl AppState {
                     Arc::clone(&cancel_flag),
                     move |event| {
                         let worker_event = match event {
-                            ChatStreamEvent::ModelStarted => WorkerEvent::ChatPhase("Czekam na model"),
-                            ChatStreamEvent::Thinking => WorkerEvent::ChatPhase("Model analizuje"),
+                            ChatStreamEvent::ModelStarted => WorkerEvent::ChatPhase(TurnStage::Waiting),
+                            ChatStreamEvent::Thinking => WorkerEvent::ChatPhase(TurnStage::Thinking),
                             ChatStreamEvent::Text(chunk) => WorkerEvent::ChatChunk {
                                 tone: LineTone::Plain,
                                 chunk,
@@ -2615,11 +2728,15 @@ impl AppState {
     fn apply_worker_event(&mut self, event: WorkerEvent) -> bool {
         match event {
             WorkerEvent::ChatPhase(phase) => {
-                self.phase = phase;
+                if phase == TurnStage::Waiting {
+                    self.requests += 1;
+                    self.phase_started = std::time::Instant::now();
+                }
+                self.set_phase(phase);
                 false
             }
             WorkerEvent::ChatChunk { tone, chunk } => {
-                self.phase = "Pisanie odpowiedzi";
+                self.set_phase(TurnStage::Writing);
                 if self.active_native_chat_running() {
                     let next_chars = self
                         .live_output_chars
@@ -2635,7 +2752,7 @@ impl AppState {
                 false
             }
             WorkerEvent::ChatToolStarted { id, name, detail } => {
-                self.phase = "Wywołanie narzędzia";
+                self.set_phase(TurnStage::Tool);
                 self.begin_tool_activity(&id, &name);
                 if let Some(entry) = self.tool_activity.last_mut() { entry.display = detail; }
                 false
@@ -2648,7 +2765,7 @@ impl AppState {
                 elapsed_ms,
             } => {
                 self.complete_tool_activity(&id, &name, &display, failed, elapsed_ms);
-                self.phase = "Wynik narzędzia";
+                self.set_phase(TurnStage::Result);
                 false
             }
             WorkerEvent::Truncated { reason } => {
@@ -6301,7 +6418,7 @@ mod tests {
         split_command_tokens, styled, unsupported_tui_command_notice, ActiveCommand,
         ActiveCommandKind, AppAction, AppState, CancelBehavior, DegradationState, LineTone,
         ModelCapabilitySummary, MouseCaptureToast, Screen, TelegramSendOutcome, TokenUsageSummary,
-        ToolActivity, ToolOutcome, WorkerEvent, HELP_ENTRIES,
+        ToolActivity, ToolOutcome, TurnStage, WorkerEvent, HELP_ENTRIES,
     };
     use crate::client::{AppSnapshot, CliBridgeResult, ExtensionHostResult, MemphisClient};
     use crate::config::TuiConfig;
@@ -6515,7 +6632,7 @@ mod tests {
         let activity = ToolActivity {
             id: "call-1".into(), name: "memphis_chain_verify".into(),
             display: "chain_verify: ok (1 chains, 86 blocks)".into(),
-            outcome: ToolOutcome::Succeeded, elapsed_ms: 90,
+            outcome: ToolOutcome::Succeeded, elapsed_ms: 90, started: None,
         };
         assert_eq!(activity.label(), "chain verify");
         assert_eq!(activity.summary(), "ok (1 chains, 86 blocks)");
@@ -6563,15 +6680,15 @@ mod tests {
         let mut messages = Vec::new();
         for index in 0..4 {
             messages.push(serde_json::from_value(serde_json::json!({
-                "role": "tool", "content": format!("tool-summary-{index}"),
+                "role": "tool", "content": format!("exit={index}"),
                 "created_at": "2026-01-01T00:00:00Z", "tool_name": "memphis_exec"
             })).unwrap());
         }
         app.apply_session_history(session, messages, Some(4));
         assert_eq!(app.tool_activity.len(), 3);
-        assert_eq!(app.tool_activity[0].display, "tool-summary-1");
+        assert_eq!(app.tool_activity[0].display, "exit=1");
         assert!(app.tool_activity.iter().all(|a| a.outcome == ToolOutcome::Unknown));
-        assert!(!app.output_buffer.iter().any(|line| line.content.contains("tool-summary-")));
+        assert!(!app.output_buffer.iter().any(|line| line.content.contains("exit=")));
     }
 
     #[test]
@@ -6580,6 +6697,63 @@ mod tests {
         app.apply_worker_event(WorkerEvent::ChatToolStarted { id: "x".into(), name: "memphis_exec".into(), detail: "git".into() });
         assert_eq!(app.tool_activity[0].display, "git");
         assert_eq!(app.tool_activity[0].outcome, ToolOutcome::Pending);
+    }
+
+    #[test]
+    fn strip_results_exclude_free_text_from_history_and_live_events() {
+        for (name, value, expected) in [
+            ("memphis_decide", "decided: SECRET", ""),
+            ("memphis_cron_script", "cron added: SECRET.sh", ""),
+            ("memphis_exec", "error: SECRET exit=1", ""),
+            ("memphis_git", "git diff exit=2", "exit=2"),
+            ("memphis_grep", "grep hits=12", "trafienia 12"),
+            ("memphis_code_read", "read 4 lines (of 6)", "odczytano 4 w."),
+            ("memphis_chain_query", "chain_query: SECRET (12 blocks)", "bloki 12"),
+            ("memphis_chain_verify", "chain_verify: ok (1 chains, 86 blocks)", "bloki 86"),
+        ] {
+            assert_eq!(ToolActivity::result(name, value), expected);
+        }
+    }
+
+    #[test]
+    fn live_activity_preserves_action_and_counts_past_the_history_limit() {
+        let mut app = AppState::new(config());
+        app.turn_started = Some(std::time::Instant::now());
+        app.apply_worker_event(WorkerEvent::ChatPhase(TurnStage::Waiting));
+        app.apply_worker_event(WorkerEvent::ChatPhase(TurnStage::Thinking));
+        assert_eq!(app.live_phase().unwrap().stage, TurnStage::Thinking);
+        for _ in 0..42 {
+            app.apply_worker_event(WorkerEvent::ChatToolStarted {
+                id: "x".into(), name: "memphis_exec".into(), detail: "git status".into(),
+            });
+            assert!(app.tool_activity.last().unwrap().started.is_some());
+            app.complete_tool_activity("x", "memphis_exec", "exit=1", false, 300);
+        }
+        app.apply_worker_event(WorkerEvent::ChatPhase(TurnStage::Waiting));
+        let phase = app.live_phase().unwrap();
+        assert_eq!((phase.requests, phase.actions), (2, 42));
+        assert_eq!(app.tool_activity.len(), 40);
+        let last = app.tool_activity.last().unwrap();
+        assert_eq!(last.display, "git status · exit=1");
+        assert_eq!(last.outcome, ToolOutcome::Failed);
+        assert!(last.started.is_none());
+        app.begin_tool_activity("denied", "memphis_exec");
+        app.complete_tool_activity("denied", "memphis_exec", "error: SECRET", true, 1);
+        assert!(app.tool_activity.last().unwrap().display.is_empty());
+    }
+
+    #[test]
+    fn resource_and_tool_toggles_preserve_prompt() {
+        let mut app = AppState::new(config());
+        app.set_input_text("draft".into());
+        for expected in [true, false] {
+            for key in [4, 6] {
+                app.handle_key(KeyEvent::new(KeyCode::F(key), KeyModifiers::NONE));
+            }
+            assert_eq!(app.show_resources, expected);
+            assert_eq!(app.expand_tools, expected);
+            assert_eq!(app.input_buffer, "draft");
+        }
     }
 
     #[test]

@@ -5,6 +5,7 @@ mod notification;
 mod prompt;
 mod search;
 mod status_bar;
+mod system;
 
 pub use activity::ToolActivityStrip;
 pub use body::{OutputBody, ScrollState};
@@ -13,6 +14,7 @@ pub use notification::NotificationBanner;
 pub use prompt::{prompt_layout, PromptState, PromptWidget, MAX_PROMPT_ROWS};
 pub use search::SearchBar;
 pub use status_bar::StatusBar;
+pub use system::render_resources;
 #[cfg(test)]
 pub use status_bar::status_bar_text;
 

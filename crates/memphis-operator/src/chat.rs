@@ -27,6 +27,7 @@ use crate::chat_tool_catalog::{
     max_tool_tier_from_env, native_tool_definitions, native_tool_is_read_only, tool_tier,
 };
 use crate::chat_tool_executor::{execute_native_tool_for_turn, native_tool_result_failed};
+use crate::tool_activity::safe_tool_action_detail;
 use crate::{
     provider::{
         configured_provider_statuses, resolve_provider, ChatMessage, ChatRequestOptions,
@@ -617,26 +618,6 @@ impl OperatorRuntime {
     }
 }
 
-/// A short nonsecret description of a tool action while it is running.
-/// Only known executable names are shown; arguments may contain secrets.
-fn safe_tool_action_detail(call: &crate::provider::ChatToolCall) -> String {
-    if call.name != "memphis_exec" {
-        return String::new();
-    }
-    let executable = call
-        .arguments
-        .get("command")
-        .and_then(|v| v.as_str())
-        .and_then(|s| s.split_whitespace().next())
-        .and_then(|s| s.rsplit('/').next())
-        .unwrap_or("");
-    match executable {
-        "git" | "cargo" | "npm" | "node" | "python" | "python3" | "rg" | "ls" | "find" | "cat"
-        | "pwd" | "curl" => executable.to_string(),
-        _ => String::new(),
-    }
-}
-
 /// One turn of the operator loop: ask the provider, run the tools it asks
 /// for, repeat until it answers without tool calls.
 #[allow(clippy::too_many_arguments)]
@@ -1024,8 +1005,7 @@ fn run_turn(
                 // Tell the surface the call is about to run, so a tool
                 // that takes ninety seconds shows as pending instead of
                 // leaving the agent looking idle. The event carries the
-                // name and the id only: no arguments, no result, and
-                // nothing about an outcome that has not happened yet.
+                // name, id and a bounded description. No raw arguments.
                 on_chunk(ChatStreamEvent::ToolStarted {
                     id: tool_call.id.clone(),
                     name: tool_call.name.clone(),
@@ -1276,18 +1256,6 @@ mod tests {
         Arc,
     };
     use std::time::{SystemTime, UNIX_EPOCH};
-
-    #[test]
-    fn safe_tool_detail_never_includes_command_arguments() {
-        let mut call = ChatToolCall {
-            id: "x".into(),
-            name: "memphis_exec".into(),
-            arguments: json!({"command":"git status --example-sensitive-value"}),
-        };
-        assert_eq!(safe_tool_action_detail(&call), "git");
-        call.arguments = json!({"command":"unknown-tool secret"});
-        assert!(safe_tool_action_detail(&call).is_empty());
-    }
 
     #[test]
     fn native_max_tokens_respects_explicit_env_and_default() {

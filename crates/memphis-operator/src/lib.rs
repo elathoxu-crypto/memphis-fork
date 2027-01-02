@@ -32,6 +32,7 @@ mod ssrf_guard;
 mod telemetry;
 mod text_truncation;
 mod think_stripper;
+mod tool_activity;
 pub mod tool_api;
 mod writer_admission;
 

@@ -4,6 +4,7 @@ mod clipboard;
 mod client;
 mod config;
 mod error_log;
+mod resources;
 mod sanitize;
 mod ui;
 mod widgets;
@@ -330,13 +331,14 @@ fn main() -> ExitCode {
         return run_command(&mut app, &mut client, &command, args.json);
     }
 
-    let _terminal = match TerminalGuard::enter() {
+    let mut terminal = match TerminalGuard::enter() {
         Ok(terminal) => terminal,
         Err(error) => {
             eprintln!("failed to enter terminal mode: {error}");
             return ExitCode::FAILURE;
         }
     };
+    app.mouse_captured = terminal.mouse_captured;
     let mut last_refresh = Instant::now();
     let mut renderer = match ui::UiRenderer::new() {
         Ok(renderer) => renderer,
@@ -456,12 +458,16 @@ fn main() -> ExitCode {
                 }
             };
 
-            // Mouse wheel → scroll the body. Other mouse events
-            // (click, drag) are intentionally ignored — we don't have
-            // a mouse-driven UI, only scroll. Three-line steps match
-            // most terminal expectations.
-            if let Event::Mouse(MouseEvent { kind, .. }) = next_event {
+            // Hit-test only the button drawn on the last frame. Dragging
+            // and terminal text selection must not toggle the panel.
+            if let Event::Mouse(MouseEvent { kind, column, row, .. }) = next_event {
                 match kind {
+                    MouseEventKind::Down(event::MouseButton::Left)
+                        if app.mouse_captured && !app.help_visible
+                            && renderer.system_button_hit(column, row) =>
+                    {
+                        app.show_resources = !app.show_resources;
+                    }
                     MouseEventKind::ScrollUp => renderer.scroll_up(3),
                     MouseEventKind::ScrollDown => renderer.scroll_down(3),
                     _ => {}
@@ -533,6 +539,7 @@ fn main() -> ExitCode {
                         };
                         if result.is_ok() {
                             app.mouse_captured = new_state;
+                            terminal.mouse_captured = new_state;
                             app.mouse_capture_toast = Some(MouseCaptureToast::fresh(new_state));
                         }
                     }
